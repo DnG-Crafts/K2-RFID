@@ -24,8 +24,21 @@ public final class MockTransport: APDUTransport {
     /// Every APDU received, for assertions about command sequences.
     public private(set) var log: [[UInt8]] = []
 
+    /// Number of times `reset()` has been called, for asserting recovery behaviour.
+    public private(set) var resetCount = 0
+    /// Set when authentication fails, mirroring real MIFARE hardware: until the card is reset,
+    /// every subsequent command fails regardless of whether the next key is correct.
+    public private(set) var sessionPoisoned = false
+
     private var loadedKey: MifareKey?
     private var authenticatedSector: Int?
+
+    public func reset() throws {
+        resetCount += 1
+        sessionPoisoned = false
+        authenticatedSector = nil
+        loadedKey = nil   // the reader's volatile key slot does not survive a reset
+    }
 
     public init(uid: [UInt8] = [0x80, 0xA6, 0x79, 0x39]) {
         self.uid = uid
@@ -57,6 +70,12 @@ public final class MockTransport: APDUTransport {
         log.append(apdu)
         guard apdu.count >= 4, apdu[0] == 0xFF else { return fail(0x6D, 0x00) }
 
+        // A poisoned session rejects everything except loading a key and resetting, exactly as
+        // real hardware does after a failed authentication.
+        if sessionPoisoned && apdu[1] != 0x82 {
+            return fail(0x69, 0x82)
+        }
+
         switch apdu[1] {
         case 0xCA:  // Get UID
             return APDUResponse(data: uid, sw1: 0x90, sw2: 0x00)
@@ -77,10 +96,16 @@ public final class MockTransport: APDUTransport {
             let block = Int(apdu[7])
             guard block < MifareClassicCard.blockCount else { return fail(0x6A, 0x82) }
             let sector = MifareClassicCard.sector(ofBlock: block)
-            if unauthenticatableSectors.contains(sector) { return fail(0x69, 0x82) }
+            if unauthenticatableSectors.contains(sector) {
+                sessionPoisoned = true
+                return fail(0x69, 0x82)
+            }
             let keys = sectorKeys[sector]
             let expected = apdu[8] == MifareKeyType.keyA.rawValue ? keys.keyA : keys.keyB
-            guard key == expected else { return fail(0x69, 0x82) }
+            guard key == expected else {
+                sessionPoisoned = true
+                return fail(0x69, 0x82)
+            }
             authenticatedSector = sector
             return ok()
 

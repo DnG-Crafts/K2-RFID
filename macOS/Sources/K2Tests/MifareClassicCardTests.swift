@@ -186,9 +186,66 @@ let mifareCardTests = TestSuite(name: "MIFARE Classic card operations", cases: [
         t.equal(Array(block0.prefix(4)), [0x80, 0xA6, 0x79, 0x39])
     },
 
+    // MARK: - Session-poisoning regression
+    //
+    // Real hardware: an ACR1552 with a programmed tag reported auth failure on EVERY sector,
+    // including factory-key sector 0, because one wrong-key attempt poisoned the session and
+    // nothing reset it. The Arduino firmware avoids this by re-selecting the card between key
+    // attempts. These tests pin that behaviour so the fix cannot silently regress.
+
+    test("a failed auth poisons the session until reset") { t in
+        let mock = MockTransport()
+        let card = MifareClassicCard(transport: mock)
+        mock.sectorKeys[0] = .init(keyA: .default, keyB: .default)
+
+        // Wrong key on sector 1 poisons the session...
+        mock.sectorKeys[1] = .init(keyA: MifareKey(hex: "A0A1A2A3A4A5")!,
+                                   keyB: MifareKey(hex: "A0A1A2A3A4A5")!)
+        try card.loadKey(.default)
+        _ = try? card.authenticate(block: 4, keyType: .keyA)
+        t.expect(mock.sessionPoisoned, "a wrong key must poison the session")
+
+        // ...so even a correct key on a factory sector now fails.
+        try card.loadKey(.default)
+        t.equal(try? card.authenticate(block: 0, keyType: .keyA), false,
+                "poisoned session must reject even a correct key")
+
+        // Reset clears it.
+        try mock.reset()
+        try card.loadKey(.default)
+        t.equal(try card.authenticate(block: 0, keyType: .keyA), true,
+                "reset must restore the ability to authenticate")
+    }
+
+    ,test("authenticateAny recovers after a wrong first key") { t in
+        let mock = MockTransport()
+        let card = MifareClassicCard(transport: mock)
+        let secret = MifareKey(hex: "A0A1A2A3A4A5")!
+        mock.sectorKeys[1] = .init(keyA: secret, keyB: secret)
+
+        // Deliberately put the WRONG key first — this is the ordering that broke real hardware.
+        let result = try card.authenticateAny(sector: 1, keys: [.default, secret])
+        t.equal(result.key, secret, "must find the correct key despite a failed first attempt")
+        t.expect(mock.resetCount > 0, "must have reset the card after the failed attempt")
+    }
+
+    ,test("dumpAll still reads factory sectors after a wrong key on an earlier sector") { t in
+        // The exact real-world scenario: sector 1 is locked, sectors 0 and 2+ are factory.
+        // Without reset, the sector-1 failure cascades and the whole card reads as locked.
+        let mock = MockTransport()
+        let card = MifareClassicCard(transport: mock)
+        mock.unauthenticatableSectors = [1]
+
+        let dumps = try card.dumpAll(keys: [.default])
+        t.expect(dumps[1].authFailed, "sector 1 is genuinely locked")
+        t.expect(!dumps[0].authFailed, "sector 0 must still be readable")
+        t.expect(!dumps[2].authFailed, "sector 2 must still be readable after the sector-1 failure")
+        t.equal(dumps.filter { !$0.authFailed }.count, 15, "15 of 16 sectors must be readable")
+    }
+
     // End-to-end: lock a sector with the derived key exactly as a programmed tag would,
     // then prove the factory key fails and the derived key opens it.
-    test("derived key opens a sector locked to that derived key") { t in
+    ,test("derived key opens a sector locked to that derived key") { t in
         let (mock, card) = makeCard()
         let uid: [UInt8] = [0x80, 0xA6, 0x79, 0x39]
         let derived = try CrealityCrypto.deriveSectorKey(uid: uid)

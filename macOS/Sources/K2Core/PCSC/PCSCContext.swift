@@ -108,7 +108,7 @@ public final class PCSCContext {
 /// A connected card. Disconnects on deinit.
 public final class CardSession {
     private var handle: UnsafeMutableRawPointer?
-    private let protocolID: UInt32
+    fileprivate var protocolID: UInt32
     public let readerName: String
 
     init(handle: UnsafeMutableRawPointer?, protocolID: UInt32, readerName: String) {
@@ -136,6 +136,14 @@ public final class CardSession {
 }
 
 extension CardSession: APDUTransport {
+    /// Resets the card, clearing poisoned crypto state left by a failed MIFARE authentication.
+    public func reset() throws {
+        var proto: UInt32 = 0
+        let rv = k2_reconnect(handle, &proto)
+        if let err = PCSCError.from(rv) { throw err }
+        protocolID = proto
+    }
+
     /// Sends a raw APDU and returns the response including status bytes.
     public func transmit(_ apdu: [UInt8]) throws -> APDUResponse {
         var rx = [UInt8](repeating: 0, count: 264)

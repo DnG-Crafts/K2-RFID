@@ -6,6 +6,24 @@ import Foundation
 /// `MockTransport` in tests, with no reader attached.
 public protocol APDUTransport: AnyObject {
     func transmit(_ apdu: [UInt8]) throws -> APDUResponse
+
+    /// Resets the card session.
+    ///
+    /// A failed MIFARE authentication leaves the card's crypto state poisoned: every subsequent
+    /// command on the same session fails too, so trying a second key without a reset always
+    /// reports failure regardless of whether that key is correct. The Arduino firmware works
+    /// around this by re-selecting the card (`PICC_IsNewCardPresent` + `PICC_ReadCardSerial`)
+    /// between key attempts; over PC/SC the equivalent is `SCardReconnect` with a card reset.
+    ///
+    /// Observed on real hardware: an ACR1552 with a programmed tag reported auth failure on
+    /// *every* sector — including factory-key sector 0 — purely because an earlier wrong-key
+    /// attempt was never reset.
+    func reset() throws
+}
+
+public extension APDUTransport {
+    /// Transports with no session state need do nothing.
+    func reset() throws {}
 }
 
 /// A 6-byte MIFARE Classic sector key.

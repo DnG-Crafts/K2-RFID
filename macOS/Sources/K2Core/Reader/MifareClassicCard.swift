@@ -77,9 +77,14 @@ public final class MifareClassicCard {
 
     /// Loads each candidate key and tries both key types until one authenticates.
     ///
-    /// Returns the combination that worked. Order matters: callers should pass the most
-    /// likely key first. On this hardware, key B with the default key is what opens
-    /// factory sectors, while key A does not.
+    /// Returns the combination that worked. Order matters: callers should pass the most likely
+    /// key first. On this hardware, key B with the default key opens factory sectors while key A
+    /// does not, so both types are tried.
+    ///
+    /// The card is reset after every failed attempt. This is not defensive padding — a failed
+    /// MIFARE auth poisons the session, so without the reset the *second* key always appears to
+    /// fail too, and a whole card reads as unauthenticatable after one wrong guess. See
+    /// `APDUTransport.reset()`.
     @discardableResult
     public func authenticateAny(
         sector: Int,
@@ -88,11 +93,13 @@ public final class MifareClassicCard {
     ) throws -> (key: MifareKey, keyType: MifareKeyType) {
         let block = Self.firstBlock(ofSector: sector)
         for key in keys {
-            try loadKey(key)
             for type in keyTypes {
-                if try authenticate(block: block, keyType: type) {
+                // Reload after a reset: the reader's volatile key slot does not survive it.
+                try loadKey(key)
+                if (try? authenticate(block: block, keyType: type)) == true {
                     return (key, type)
                 }
+                try? transport.reset()
             }
         }
         throw PCSCError.authenticationFailed(sector: sector)

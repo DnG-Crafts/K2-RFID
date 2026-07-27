@@ -70,13 +70,20 @@ case "watch":
 
 case "dump":
     guard let ctx = openContext() else { exit(1) }
-    var keys: [MifareKey] = [.default]
-    if let idx = args.firstIndex(of: "--keys"), idx + 1 < args.count {
-        keys = args[idx + 1].split(separator: ",").compactMap { MifareKey(hex: String($0)) }
-        guard !keys.isEmpty else { print("No valid keys parsed."); exit(1) }
-    }
     guard let session = waitForCard(ctx) else { print("Timed out."); exit(2) }
-    _ = describe(session)
+    let (_, uid) = describe(session)
+
+    // The sector key is derived from this tag's own UID, so it must be computed per tag
+    // rather than supplied. Extra keys can still be passed for experimentation.
+    var keys: [MifareKey] = []
+    if !uid.isEmpty, let derived = try? CrealityCrypto.deriveSectorKey(uid: uid) {
+        keys.append(derived)
+        print("Derived: \(derived) (from UID via AES-128-ECB)")
+    }
+    keys.append(.default)
+    if let idx = args.firstIndex(of: "--keys"), idx + 1 < args.count {
+        keys += args[idx + 1].split(separator: ",").compactMap { MifareKey(hex: String($0)) }
+    }
     print("Keys:    \(keys.map(\.description).joined(separator: ", "))\n")
 
     let card = MifareClassicCard(transport: session)
@@ -91,6 +98,15 @@ case "dump":
             let data = d.blocks[block]!
             let marker = MifareClassicCard.isTrailer(block: block) ? "T" : " "
             print("   b\(String(format: "%02d", block))\(marker): \(data.hexStringSpaced)  |\(data.asciiDump)|")
+        }
+        // Sector 1 carries the AES-encrypted spool record; show the decrypted form too.
+        if d.sector == 1 {
+            let ordered = [4, 5, 6].compactMap { d.blocks[$0] }
+            if ordered.count == 3, let plain = try? CrealityCrypto.decryptPayload(ordered) {
+                print("   ── decrypted payload ──")
+                print("   hex  : \(plain.hexString)")
+                print("   ascii: |\(plain.asciiDump)|")
+            }
         }
     }
 

@@ -1,0 +1,83 @@
+# TEST_MATRIX
+
+Run: `cd macOS && swift run K2Tests` · Hardware: `cd macOS && swift run k2diag <cmd>`
+Status at last update: **169 automated tests passing**, 0 failing.
+
+## Automated — domain (no hardware required)
+
+| Area | Scenario | Type | Status |
+|---|---|---|---|
+| Hex | byte↔hex round-trip, spaced form, ASCII dump | unit | pass |
+| Hex | malformed input (odd length, non-hex) rejected | unit | pass |
+| MIFARE key | default key, wrong length rejected, hex parsing | unit | pass |
+| Card type | real ACR1552 ATR → Classic 1K; 4K/Ultralight; unknown ATR | unit | pass |
+| Geometry | block/sector maths, trailer + manufacturer detection | unit | pass |
+| Auth | default key succeeds; wrong key returns false, does not throw | unit | pass |
+| Auth | `authenticateAny` finds the right key; throws when none work | unit | pass |
+| Auth | **failed auth poisons session until reset** (real hardware bug) | regression | pass |
+| Auth | `authenticateAny` recovers after a wrong first key | regression | pass |
+| Auth | `dumpAll` still reads factory sectors after an earlier failure | regression | pass |
+| Auth | derived key opens a sector locked to that derived key | integration | pass |
+| Read/write | write→read round-trip through the mock card | unit | pass |
+| Safety | refuses to write block 0 (manufacturer) | unit | pass |
+| Safety | refuses trailer write without explicit opt-in | unit | pass |
+| Safety | allows trailer write with opt-in, preserving access bits | unit | pass |
+| Safety | full backup captured before the first write APDU | unit | pass |
+| Safety | non-1K card and non-4-byte UID refused before any APDU | unit | pass |
+| Crypto | keys match Arduino `u_key` / `d_key` byte-for-byte | unit | pass |
+| Crypto | golden vectors vs. compiled Arduino reference (4 vectors) | golden | pass |
+| Crypto | ECB determinism; equal tails ⇒ equal block 6 | unit | pass |
+| Crypto | payload round-trip; wrong lengths rejected | unit | pass |
+| Codec | record encode/decode round-trip; all field validations | unit | pass |
+| Codec | spec correction — block 6 is not invariant across serials | regression | pass |
+| Material DB | real-fixture decode; misspelled `meterialType` preserved | unit | pass |
+| Material DB | string-vs-number fields (`diameter`/`density`) both ways | unit | pass |
+| Material DB | loss-free round-trip of unmodelled fields | unit | pass |
+| Material DB | duplicate-id rejected (Windows defect a) | regression | pass |
+| Material DB | edit replaces in place (Windows defect b) | regression | pass |
+| Material DB | unknown id throws, no mutate-while-enumerating (defect c) | regression | pass |
+| Material DB | empty list still persists (Windows defect d) | regression | pass |
+| Material DB | version comparison numeric not lexicographic | unit | pass |
+| Material DB | malformed JSON leaves state untouched | unit | pass |
+| Colour | 31,861 records load; header/payload checksum agree | unit | pass |
+| Colour | exact and nearest matches; black/white/edges | unit | pass |
+| Colour | tie-breaks by CSV row order (5 verified vectors) | regression | pass |
+| Colour | 7-char field with non-zero leading nibble rejected | unit | pass |
+| Colour | 600/600 identical vs. independent reimplementation | cross-check | pass |
+
+## Hardware-in-the-loop (executed on the user's ACS ACR1552)
+
+| Scenario | Method | Result |
+|---|---|---|
+| Reader enumeration | `k2diag readers` | pass — 2 contactless slots |
+| Card type via ATR | `k2diag watch` | pass — MIFARE Classic 1K |
+| UID read | `FF CA 00 00 00` | pass — 4 tags read |
+| Blank tag, factory key | fresh-session probe | pass — key B opens 15/16 sectors |
+| Full 16-sector dump | `k2diag dump` | pass |
+| **OEM tag, all known keys** | fresh-session probe, 6 keys × 2 types | **locked — see D-009** |
+| `SCARD_SHARE_DIRECT` | probe | unsupported on macOS (D-005) |
+| Write to a physical tag | — | **NOT YET RUN — needs user consent** |
+| Read back a tag we wrote | — | **NOT YET RUN — blocked on the above** |
+
+## UI scenarios (pending UI-01 / UI-02)
+
+| Flow | Scenario | Status |
+|---|---|---|
+| Reader status | no reader; reader present, no tag; unplug mid-session | pending |
+| Tag read | blank tag; tag we wrote; OEM/locked tag; unsupported card type | pending |
+| Tag write | confirmation shown; backup surfaced; success; failure mid-write | pending |
+| Tag write | trailer write requires explicit advanced opt-in | pending |
+| Materials | empty DB; browse; add; edit; delete-with-confirm; validation errors | pending |
+| Materials | id formats the shipped data actually uses (`E1001`, `P1001`) accepted | pending |
+| Printers | none configured; add; upload with progress + cancel; upload failure | pending |
+| Printers | password never rendered in plain text | pending |
+| Settings | persistence across launches | pending |
+| Cross-cutting | full keyboard navigation; VoiceOver on icon-only controls | pending |
+| Cross-cutting | light and dark mode | pending |
+
+## Known gaps
+
+- **No end-to-end write has been performed on physical hardware.** This is the single most
+  important remaining validation and requires explicit user consent before writing to a real tag.
+- **No Creality printer is available**, so printer-side acceptance of a written tag and the
+  SSH upload flow are unverifiable here; both are covered only by mocks.
