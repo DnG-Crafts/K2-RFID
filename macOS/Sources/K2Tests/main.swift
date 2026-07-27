@@ -9,5 +9,9 @@ let exitCode = TestDriver.run([
     mifareCardTests,
     apduResponseTests,
     crealityCryptoTests,
+    spoolRecordTests,
+    spoolRecordValidationTests,
+    spoolRecordGoldenTests,
+    tagServiceTests,
 ])
 exit(exitCode)
