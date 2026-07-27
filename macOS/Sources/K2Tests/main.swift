@@ -19,5 +19,11 @@ let exitCode = TestDriver.run([
 
     // Material database
     materialDatabaseTests,
+
+    // Colour matching
+    colorTableTests,
+    colorMatcherTests,
+    colorHexTests,
+    colorTableIntegrityTests,
 ])
 exit(exitCode)
