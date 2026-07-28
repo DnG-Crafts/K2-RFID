@@ -126,32 +126,12 @@ struct RootView: View {
         case .tag:
             TagView(monitor: env.monitor, model: env.tagModel, settings: env.settings)
         case .materials:
-            MaterialsPlaceholder()
+            MaterialsView(model: env.materialsModel)
         case .printers:
-            PrintersPlaceholder()
+            PrintersView(model: env.printerModel)
         case .settings:
             SettingsPane(settings: env.settings, monitor: env.monitor)
                 .navigationTitle("Settings")
         }
-    }
-}
-
-// MARK: - Placeholders owned by the material/printer workstream
-
-/// Stub for the materials screen. Replaced in place by the material/printer workstream.
-struct MaterialsPlaceholder: View {
-    var body: some View {
-        ContentUnavailableView("Materials",
-                               systemImage: "square.stack.3d.up",
-                               description: Text("The filament catalogue screen is not built yet."))
-    }
-}
-
-/// Stub for the printers screen. Replaced in place by the material/printer workstream.
-struct PrintersPlaceholder: View {
-    var body: some View {
-        ContentUnavailableView("Printers",
-                               systemImage: "printer",
-                               description: Text("The printer database screen is not built yet."))
     }
 }

@@ -14,6 +14,10 @@ final class AppEnvironment: ObservableObject {
     let toasts: ToastCenter
     let settings: AppSettings
     let tagModel: TagViewModel
+    // Owned here rather than created per-view so selections, edits and load state survive
+    // switching sidebar sections.
+    let materialsModel: MaterialsViewModel
+    let printerModel: PrinterViewModel
 
     init() {
         let monitor = ReaderMonitor()
@@ -22,6 +26,13 @@ final class AppEnvironment: ObservableObject {
         self.toasts = toasts
         self.settings = AppSettings()
         self.tagModel = TagViewModel(monitor: monitor, toasts: toasts)
+        // Falling back to a temporary directory keeps the app usable (and the failure visible
+        // in the screens' own error states) rather than trapping at launch.
+        let storage = (try? MaterialStorage.applicationSupport())
+            ?? MaterialStorage(directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent("CFS-RFID/material_database", isDirectory: true))
+        self.materialsModel = MaterialsViewModel(storage: storage)
+        self.printerModel = PrinterViewModel(storage: storage)
     }
 
     static let tagMemoryWindowID = "tag-memory"
