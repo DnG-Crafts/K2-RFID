@@ -80,7 +80,22 @@ Read-only. Nothing was written to the printer and it was not rebooted.
 | Our parser vs. the real database | pass — decodes, and round-trips **20** base keys + ~90 kvParam keys per record with zero loss |
 | Upload / reboot | **NOT RUN — would modify the printer** |
 
-## UI scenarios (pending UI-01 / UI-02)
+## UI scenarios — confirmed on hardware by the user
+
+| Flow | Result |
+|---|---|
+| Read mode auto-reads a presented tag | **pass** |
+| Read result stays after the tag is lifted | **pass** |
+| Write mode auto-writes on presentation | **pass** |
+| Post-write re-read shows the new contents | **pass** |
+| Shared read/write layout | **pass** |
+| Colour palette + Custom… wheel | **pass** |
+| Reader screen shows one device, two slots | **pass** |
+| Materials catalogue (66 filaments, seeded) | **pass** |
+
+User confirmation: "works as designed."
+
+## UI scenarios (detail, from the build-out)
 
 | Flow | Scenario | Status |
 |---|---|---|
