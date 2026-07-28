@@ -33,7 +33,7 @@ It **cannot read a genuine Creality factory tag.** Those sectors are protected w
 has not published. Neither can the Windows app, the Android app, or the Arduino firmware: all three
 know exactly two keys — the factory default `FFFFFFFFFFFF` and a key derived from the card UID —
 and a grep of the entire upstream project finds no third. That is a property of the original
-project, not a gap in this port. See `DECISIONS.md` D-009.
+project, not a gap in this port. See [`docs/DECISIONS.md`](docs/DECISIONS.md) D-009.
 
 ## Using it
 
@@ -111,7 +111,7 @@ carries the same two AES keys as decimal byte arrays. Golden vectors are generat
 that firmware natively (`Tools/aes-reference-check.sh`) rather than by hand — which caught a wrong
 constant in the extracted spec.
 
-Deliberate divergences from the Windows original, each with reasoning in `DECISIONS.md`:
+Deliberate divergences from the Windows original, each with reasoning in [`docs/DECISIONS.md`](docs/DECISIONS.md):
 verification after every write, pre-write backups, validated access bits, Keychain-backed SSH
 credentials instead of cleartext in the registry, atomic uploads that cannot truncate a printer's
 database, and several fixed defects (duplicate filament IDs, edits that appended instead of
