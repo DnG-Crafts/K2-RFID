@@ -20,8 +20,63 @@ import Foundation
 /// There is **no detection** — SPEC-04 §4. The "type" is a display string the user picked from
 /// a combo box, populated from local `material_database/<name>.json` filenames, which came from
 /// Creality Cloud printer names ("K2 Plus", "K1 Max", "Hi Combo", …).
+/// Classification is **shared with ``PrinterType``** — see
+/// ``PrinterFamily/init(identifying:)``. The two used to disagree in three ways: this one
+/// defaulted an unrecognised name to `.k2` (handing it K2's root password and `/mnt/UDISK`)
+/// while `PrinterType.init(identifying:)` returned `nil`; this one stripped `creality` from
+/// *anywhere* in the string with `range(of:)` rather than as the documented leading token; and
+/// `PrinterType` has no `.i7`. Now there is one tokenizer, one alias table per family, and no
+/// silent fallback.
 public enum PrinterFamily: String, Equatable, CaseIterable, Sendable {
     case k1, k2, hi, i7
+
+    /// The material-database family this printer family uses, or `nil` for `.i7`.
+    ///
+    /// `PrinterType` models the three families `db/` ships a catalogue for (`k1`/`k2`/`hi`).
+    /// The i7 appears only in Android's password table (`MainActivity.java:1136`) and has no
+    /// bundled catalogue, so it maps to nothing rather than being quietly filed under K2.
+    public var printerType: PrinterType? {
+        switch self {
+        case .k1: return .k1
+        case .k2: return .k2
+        case .hi: return .hi
+        case .i7: return nil
+        }
+    }
+
+    /// The transport-layer family for a material-database family. Total in this direction.
+    public init(_ printerType: PrinterType) {
+        switch printerType {
+        case .k1: self = .k1
+        case .k2: self = .k2
+        case .hi: self = .hi
+        }
+    }
+
+    /// Tokens recognised for the i7, which ``PrinterType`` does not model.
+    private static let i7Aliases: Set<String> = ["i7", "i7 pro", "i7pro"]
+
+    /// Resolves a free-form printer name (a cloud printer name, a saved profile name, user
+    /// input) to a family, or `nil` when it is not recognisably one of the four.
+    ///
+    /// Delegates the k1/k2/hi decision to ``PrinterType/init(identifying:)`` so there is
+    /// exactly one anchored, token-based matcher in the codebase, and adds the i7 on top.
+    /// There is intentionally **no** default-to-K2 fallback: an unknown name must not silently
+    /// inherit K2's root password or its `/mnt/UDISK` paths.
+    public init?(identifying rawName: String) {
+        if let type = PrinterType(identifying: rawName) {
+            self.init(type)
+            return
+        }
+        let normalised = PrinterType.normalisedName(rawName)
+        guard !normalised.isEmpty else { return nil }
+        if PrinterFamily.i7Aliases.contains(normalised)
+            || PrinterFamily.i7Aliases.contains(PrinterType.leadingToken(of: rawName)) {
+            self = .i7
+            return
+        }
+        return nil
+    }
 
     /// Base directory on the printer. The *only* branch in the whole networking layer
     /// (SPEC-04 §2). Everything that is not K1 inherits the K2 path — including the Hi, which
@@ -69,19 +124,28 @@ public struct PrinterModel: Equatable, Sendable {
     public let profileName: String
     public let family: PrinterFamily
 
-    public init(profileName: String) {
+    /// Fails when the name is not recognisably one of the four families.
+    ///
+    /// **This init is failable on purpose.** It used to default an unrecognised name to `.k2`,
+    /// which meant an unknown or mistyped profile silently got K2's root password and wrote
+    /// into K2's `/mnt/UDISK` paths — a guess dressed up as a fact, on a device where a wrong
+    /// path means "silently do nothing" and a wrong password means "we tried the vendor default
+    /// against an unknown machine". A caller that genuinely knows better uses
+    /// ``init(profileName:family:)``.
+    public init?(profileName: String) {
+        guard let family = PrinterModel.family(forProfileName: profileName) else { return nil }
         self.profileName = profileName
-        self.family = PrinterModel.family(forProfileName: profileName)
+        self.family = family
     }
 
-    /// Overrides the derived family, for the case where the heuristic below guesses wrong on a
-    /// model nobody has seen yet.
+    /// Overrides the derived family, for the case where the classifier does not know a model
+    /// yet — including anything the failable init above rejects.
     public init(profileName: String, family: PrinterFamily) {
         self.profileName = profileName
         self.family = family
     }
 
-    /// Classifies a cloud printer name.
+    /// Classifies a cloud printer name, or returns `nil`.
     ///
     /// Both existing clients use **unanchored substring** tests in the order `hi`, `k1`, (`i7`),
     /// else K2 (Windows `UploadForm.cs:40-51`; Android `MainActivity.java:1131-1139`). The spec
@@ -89,23 +153,13 @@ public struct PrinterModel: Equatable, Sendable {
     /// whose name happens to contain those two letters — "…High Flow", "Ender Hi-Speed" — silently
     /// picks up the Hi password, and `K1 Max` only works by luck.
     ///
-    /// This implementation anchors instead: lowercase, drop a leading `creality` token, strip
-    /// separators, then prefix-match. Every real name in either client's catalogue
-    /// (`{"K2","K1","HI","i7"}` plus cloud variants like `K1 Max`, `K1C`, `K2 Plus`, `Hi Combo`)
-    /// classifies identically to the substring version, while "Hi" can no longer fire from the
-    /// middle of an unrelated name. Unknown names still fall back to the K2 family, matching
-    /// the existing default.
-    public static func family(forProfileName name: String) -> PrinterFamily {
-        var normalized = name.lowercased()
-        if let range = normalized.range(of: "creality") {
-            normalized.removeSubrange(range)
-        }
-        normalized = normalized.filter { $0.isLetter || $0.isNumber }
-
-        if normalized.hasPrefix("k1") { return .k1 }
-        if normalized.hasPrefix("hi") { return .hi }
-        if normalized.hasPrefix("i7") { return .i7 }
-        return .k2
+    /// This is now a thin alias for ``PrinterFamily/init(identifying:)``, which is itself built
+    /// on ``PrinterType/init(identifying:)`` — one anchored, token-based matcher for the whole
+    /// codebase. Every real name in either client's catalogue (`{"K2","K1","HI","i7"}` plus
+    /// cloud variants like `K1 Max`, `K1C`, `K2 Plus`, `Hi Combo`) still classifies the same
+    /// way; `Ender 5` and `""` now return `nil` instead of `.k2`.
+    public static func family(forProfileName name: String) -> PrinterFamily? {
+        PrinterFamily(identifying: name)
     }
 
     /// `…/box/material_database.json` — the file both flows read and write (SPEC-04 §2).
@@ -414,13 +468,19 @@ public struct PrinterService: Sendable {
     /// `reboot` always tears the connection down mid-command, so a transport-level "connection
     /// closed" immediately afterwards is success, not failure. The Windows app only survives
     /// this by accident, via a 5 s `CommandTimeout` (SPEC-04 §11.5).
+    ///
+    /// Only the *teardown message* is treated as success. This used to also accept any
+    /// `remoteCommandFailed(255, …)` whatever the message, and 255 is ssh's catch-all for
+    /// everything it does itself — a refused password, a rejected host key, a failed
+    /// negotiation. Those all reported `didReboot == true` for a printer that never restarted,
+    /// which then read back as "the upload took effect" when it had not.
     public func reboot() async throws {
         do {
             try await transport.run(command: PrinterCommand.reboot)
         } catch let error as PrinterTransportError {
             switch error {
-            case .remoteCommandFailed(let status, let message)
-                where status == 255 || PrinterService.indicatesConnectionTornDown(message):
+            case .remoteCommandFailed(_, let message)
+                where PrinterService.indicatesConnectionTornDown(message):
                 return
             case .connectionFailed(let detail) where PrinterService.indicatesConnectionTornDown(detail):
                 return

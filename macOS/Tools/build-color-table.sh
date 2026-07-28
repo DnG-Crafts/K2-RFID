@@ -37,7 +37,13 @@ if [[ ! -f "$SOURCE_DB" ]]; then
 fi
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+STAGE=""
+cleanup() {
+    rm -rf "$WORK"
+    [[ -n "$STAGE" ]] && rm -f "$STAGE"
+    return 0
+}
+trap cleanup EXIT
 
 # The C# loader opens archive.Entries[0] by index, not by name (ColorMatcher.cs:43), so the
 # member name is not load-bearing — but assert there is exactly one member so a future rebuild
@@ -52,7 +58,16 @@ unzip -p "$SOURCE_DB" > "$WORK/colornames.csv"
 
 mkdir -p "$OUT_DIR"
 
-python3 - "$WORK/colornames.csv" "$WORK/colors.bin" "$EXPECTED_RECORDS" <<'PYTHON'
+# Stage the output INSIDE $OUT_DIR, not in $WORK.
+#
+# The final `mv` below is only atomic when it is a rename(2), and rename(2) only works within a
+# single filesystem. `$WORK` is a `mktemp -d` under /var/folders, which is a different volume
+# from the repository on essentially every machine, so moving from there was copy-then-unlink —
+# i.e. exactly the non-atomic, interruptible write the comment claimed it was avoiding. A
+# sibling of the target is guaranteed to be on the target's filesystem.
+STAGE="$(mktemp "$OUT_DIR/.colors.bin.XXXXXXXX")"
+
+python3 - "$WORK/colornames.csv" "$STAGE" "$EXPECTED_RECORDS" <<'PYTHON'
 import struct
 import sys
 
@@ -147,6 +162,11 @@ print("first record:   %r #%06x" % (names[0], rgbs[0]))
 print("last record:    %r #%06x  (index %d)" % (names[-1], rgbs[-1], count - 1))
 PYTHON
 
-# Write atomically so an interrupted run cannot leave a half-written resource behind.
-mv "$WORK/colors.bin" "$OUT_FILE"
+# `mktemp` creates the stage 0600; the shipped resource is world-readable like every other
+# checked-in file.
+chmod 644 "$STAGE"
+# A same-filesystem `mv` is rename(2): the resource is either the old file or the whole new one,
+# never a truncated blob an interrupted run left behind.
+mv -f "$STAGE" "$OUT_FILE"
+STAGE=""
 echo "wrote $OUT_FILE"

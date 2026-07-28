@@ -5,7 +5,7 @@ let package = Package(
     name: "K2RFID",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "K2RFID", targets: ["K2App"]),
+        .executable(name: "K2RFID", targets: ["K2RFID"]),
         .executable(name: "k2diag", targets: ["K2Diag"]),
         .library(name: "K2Core", targets: ["K2Core"]),
     ],
@@ -23,9 +23,15 @@ let package = Package(
             dependencies: ["CPCSC"],
             resources: [.process("Resources")]
         ),
-        .executableTarget(
-            name: "K2App",
+        // The UI lives in a library target so it can be tested. A target containing `@main`
+        // cannot be a dependency, so the executable below is a two-line shim.
+        .target(
+            name: "K2AppCore",
             dependencies: ["K2Core"]
+        ),
+        .executableTarget(
+            name: "K2RFID",
+            dependencies: ["K2AppCore"]
         ),
         // Headless diagnostic CLI: enumerate readers, dump tags, verify hardware
         // without launching the GUI. Used for hardware-in-the-loop testing.
@@ -38,8 +44,9 @@ let package = Package(
         // (missing lib_TestingInterop.dylib). See DECISIONS.md D-007. Run with: swift run K2Tests
         .executableTarget(
             name: "K2Tests",
-            dependencies: ["K2Core"],
-            resources: [.process("Fixtures")]
+            dependencies: ["K2Core", "K2AppCore"],
+            resources: [.process("Fixtures")],
+            swiftSettings: [.define("K2APP_TESTS")]
         ),
     ]
 )

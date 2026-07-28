@@ -18,7 +18,13 @@
 #define TO_CTX(p)  ((SCARDCONTEXT)(uintptr_t)(p))
 #define TO_CARD(p) ((SCARDHANDLE)(uintptr_t)(p))
 
+/* Out-parameters are dereferenced unconditionally below, so a NULL one is a segfault rather
+   than a status code. Every caller in this repository passes valid pointers, but this is a
+   C boundary: the check costs nothing and turns a crash into an error Swift can report. */
+#define K2_REQUIRE(cond) do { if (!(cond)) return (int32_t)SCARD_E_INVALID_PARAMETER; } while (0)
+
 int32_t k2_establish(void **ctx) {
+    K2_REQUIRE(ctx);
     SCARDCONTEXT c = 0;
     LONG rv = SCardEstablishContext(SCARD_SCOPE_SYSTEM, NULL, NULL, &c);
     *ctx = (void *)(uintptr_t)c;
@@ -34,6 +40,7 @@ int32_t k2_is_valid(void *ctx) {
 }
 
 int32_t k2_list_readers(void *ctx, char *buf, uint32_t *len) {
+    K2_REQUIRE(len);
     DWORD l = *len;
     LONG rv = SCardListReaders(TO_CTX(ctx), NULL, buf, &l);
     *len = (uint32_t)l;
@@ -41,6 +48,7 @@ int32_t k2_list_readers(void *ctx, char *buf, uint32_t *len) {
 }
 
 int32_t k2_connect(void *ctx, const char *reader, int direct, void **card, uint32_t *proto) {
+    K2_REQUIRE(reader && card && proto);
     SCARDHANDLE h = 0;
     DWORD p = 0;
     /* SCARD_SHARE_DIRECT is not supported by macOS's PC/SC stack (returns
@@ -55,6 +63,7 @@ int32_t k2_connect(void *ctx, const char *reader, int direct, void **card, uint3
 }
 
 int32_t k2_reconnect(void *card, uint32_t *proto) {
+    K2_REQUIRE(proto);
     DWORD p = 0;
     LONG rv = SCardReconnect(TO_CARD(card), SCARD_SHARE_SHARED,
                              SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1,
@@ -70,6 +79,7 @@ int32_t k2_disconnect(void *card) {
 int32_t k2_transmit(void *card, uint32_t proto,
                     const uint8_t *tx, uint32_t txlen,
                     uint8_t *rx, uint32_t *rxlen) {
+    K2_REQUIRE(tx && rx && rxlen);
     SCARD_IO_REQUEST pci;
     pci.dwProtocol = proto;
     pci.cbPciLength = sizeof(SCARD_IO_REQUEST);
@@ -82,6 +92,7 @@ int32_t k2_transmit(void *card, uint32_t proto,
 int32_t k2_control(void *card, uint32_t code,
                    const uint8_t *tx, uint32_t txlen,
                    uint8_t *rx, uint32_t rxlen, uint32_t *out) {
+    K2_REQUIRE(out);
     DWORD o = 0;
     LONG rv = SCardControl(TO_CARD(card), code, tx, txlen, rx, rxlen, &o);
     *out = (uint32_t)o;
@@ -93,6 +104,7 @@ uint32_t k2_ioctl_escape(void) {
 }
 
 int32_t k2_atr(void *card, uint8_t *atr, uint32_t *atrlen, uint32_t *state, uint32_t *proto) {
+    K2_REQUIRE(atr && atrlen && state && proto);
     DWORD al = *atrlen, st = 0, pr = 0, namelen = 0;
     LONG rv = SCardStatus(TO_CARD(card), NULL, &namelen, &st, &pr, atr, &al);
     *atrlen = (uint32_t)al;
@@ -103,6 +115,7 @@ int32_t k2_atr(void *card, uint8_t *atr, uint32_t *atrlen, uint32_t *state, uint
 
 int32_t k2_status_change(void *ctx, const char *reader,
                          uint32_t curState, uint32_t *newState, uint32_t timeoutMs) {
+    K2_REQUIRE(reader && newState);
     SCARD_READERSTATE st;
     memset(&st, 0, sizeof(st));
     st.szReader = reader;

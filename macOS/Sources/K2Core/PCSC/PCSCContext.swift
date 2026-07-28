@@ -32,18 +32,37 @@ public final class PCSCContext {
         var buf = [CChar](repeating: 0, count: Int(len))
         let rv = k2_list_readers(handle, &buf, &len)
         if rv != 0 { return [] }
+        return Self.parseReaderNames(buf, length: Int(len))
+    }
 
-        // Multi-string: NUL-separated, double-NUL terminated.
+    /// Splits a PC/SC multi-string — NUL-separated names, double-NUL terminated — into names.
+    ///
+    /// Deliberately avoids `String(cString:)`, which was wrong here twice over:
+    ///
+    /// 1. It walks to the next NUL with no upper bound. The old `while offset < len` loop bounded
+    ///    only where each name *started*, not how far the strlen walk ran, so a buffer a driver
+    ///    forgot to terminate read straight off the end of the allocation.
+    /// 2. It substitutes U+FFFD for invalid UTF-8, which makes the returned string's `utf8.count`
+    ///    larger than the bytes it came from. Advancing the cursor by it desynchronised the parse
+    ///    from the buffer for every name after a non-UTF-8 one.
+    ///
+    /// Both terminators and the cursor are therefore computed from byte offsets only; decoding is
+    /// lossy but can no longer move the cursor.
+    static func parseReaderNames(_ buf: [CChar], length: Int) -> [String] {
+        let limit = min(max(length, 0), buf.count)
         var names: [String] = []
         var offset = 0
-        buf.withUnsafeBufferPointer { p in
-            guard let base = p.baseAddress else { return }
-            while offset < Int(len) {
-                let s = String(cString: base.advanced(by: offset))
-                if s.isEmpty { break }
-                names.append(s)
-                offset += s.utf8.count + 1
-            }
+        while offset < limit {
+            // Bounded search for this name's terminator.
+            var end = offset
+            while end < limit && buf[end] != 0 { end += 1 }
+            // A zero-length name is the second NUL that ends the multi-string.
+            if end == offset { break }
+            names.append(String(decoding: buf[offset..<end].map { UInt8(bitPattern: $0) },
+                                as: UTF8.self))
+            // If `end == limit` the final name was unterminated; it is still returned, and this
+            // pushes the cursor past the limit so the loop ends.
+            offset = end + 1
         }
         return names
     }
@@ -147,7 +166,9 @@ public final class CardSession {
         var proto: UInt32 = 0
         let rv = k2_atr(handle, &atr, &len, &state, &proto)
         if let err = PCSCError.from(rv) { throw err }
-        return Array(atr[0..<Int(len)])
+        // Clamp: the length is an out-parameter written by the driver, and slicing on a value
+        // larger than the buffer is a trap, not an error we could report.
+        return Array(atr[0..<min(Int(len), atr.count)])
     }
 }
 
@@ -166,6 +187,8 @@ extension CardSession: APDUTransport {
         var rxLen: UInt32 = 264
         let rv = k2_transmit(handle, protocolID, apdu, UInt32(apdu.count), &rx, &rxLen)
         if let err = PCSCError.from(rv) { throw err }
-        return try APDUResponse(raw: Array(rx[0..<Int(rxLen)]))
+        // Clamp for the same reason as `atr()`: a driver that over-reports the response length
+        // would otherwise turn a bad reply into a range trap instead of a handled error.
+        return try APDUResponse(raw: Array(rx[0..<min(Int(rxLen), rx.count)]))
     }
 }

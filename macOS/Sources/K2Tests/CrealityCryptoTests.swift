@@ -82,12 +82,18 @@ let crealityCryptoTests = TestSuite(name: "Creality crypto", cases: [
                  "a derived key equal to FFFFFFFFFFFF would mean the KDF silently failed")
     },
 
-    // The UID is tiled to 16 bytes; deriving from a pre-tiled UID must give the same answer.
+    // The UID is tiled to 16 bytes. This used to be asserted by deriving twice, once from the
+    // 4-byte UID and once from a pre-tiled 16-byte one — which only worked because
+    // `deriveSectorKey` accepted any non-empty UID. It no longer does (a wrong-length UID tiles
+    // to a plausible key no tag will accept), so the tiling is now checked against the primitive
+    // directly, which is a stronger statement about the same property.
     test("UID tiling equals explicit repetition") { t in
         let uid: [UInt8] = [0x80, 0xA6, 0x79, 0x39]
         let viaTiling = try CrealityCrypto.deriveSectorKey(uid: uid)
-        let viaExplicit = try CrealityCrypto.deriveSectorKey(uid: uid + uid + uid + uid)
-        t.equal(viaTiling, viaExplicit)
+        let cipher = try CrealityCrypto.encryptBlock(uid + uid + uid + uid,
+                                                     key: CrealityCrypto.derivationKey)
+        guard let expected = t.unwrap(MifareKey(bytes: Array(cipher.prefix(6)))) else { return }
+        t.equal(viaTiling, expected)
     },
 
     // MARK: - Payload

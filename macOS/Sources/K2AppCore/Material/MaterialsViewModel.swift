@@ -139,11 +139,20 @@ final class MaterialsViewModel: ObservableObject {
 
     // MARK: Inputs
 
+    /// The family whose catalogue is on screen.
+    ///
+    /// Switching it reloads, and the reload is both **cancellable** and **generation-guarded**.
+    /// It used to be a bare unstructured `Task { await load() }` with neither: flicking through
+    /// three families faster than a ~350 KB JSON decode meant three loads in flight, each
+    /// assigning `rows` when it happened to finish, so the table could settle on one family's rows
+    /// under another family's heading. `MaterialCatalog.load` already does this correctly; this is
+    /// the same pattern.
     @Published var printerType: PrinterType {
         didSet {
             guard printerType != oldValue else { return }
             UserDefaults.standard.set(printerType.rawValue, forKey: Self.selectedPrinterDefaultsKey)
-            Task { await load() }
+            loadTask?.cancel()
+            loadTask = Task { [weak self] in await self?.load() }
         }
     }
     @Published var searchText = ""
@@ -175,6 +184,8 @@ final class MaterialsViewModel: ObservableObject {
     private var database: MaterialDatabase?
     private let resolver = ColorNameResolver.shared
     private var pendingSave: Task<Void, Never>?
+    /// The in-flight catalogue load, so switching families cancels the one it supersedes.
+    private var loadTask: Task<Void, Never>?
 
     static let selectedPrinterDefaultsKey = "printerType"
 
@@ -233,17 +244,24 @@ final class MaterialsViewModel: ObservableObject {
 
     // MARK: Loading
 
+    /// Loads the catalogue for whichever family is selected when the call starts.
+    ///
+    /// Every assignment past an `await` is gated on the family still being the one this call was
+    /// started for. Cancellation alone is not enough — a task cancelled while suspended in a
+    /// detached decode still resumes and runs its continuation — so the generation check is what
+    /// actually makes a superseded load harmless.
     func load() async {
+        let generation = printerType
         loadState = .loading
         saveFailure = nil
         installedTypes = storage.installedTypes()
 
-        let db = MaterialDatabase(printerType: printerType, storage: storage)
+        let db = MaterialDatabase(printerType: generation, storage: storage)
         do {
             // Seeding writes a file, so it stays on this actor where the database object lives;
             // the expensive part (read + JSON decode of a ~350 KB catalogue) goes to a detached
             // task. `MaterialDatabaseFile` is `Sendable`, the database object is not.
-            if !storage.exists(printerType) {
+            if !storage.exists(generation) {
                 try db.seedFromBundle()
             }
             let url = db.fileURL
@@ -252,14 +270,17 @@ final class MaterialsViewModel: ObservableObject {
                 return try MaterialDatabase.decode(data)
             }.value
 
+            guard printerType == generation else { return }   // the user moved on while we loaded
+
             db.adopt(file)
             database = db
             version = db.version
             rows = db.filaments.map { FilamentRow(filament: $0) }
             installedTypes = storage.installedTypes()
             loadState = .loaded
-            await resolveColorNames()
+            await resolveColorNames(for: generation)
         } catch {
+            guard printerType == generation else { return }
             database = nil
             rows = []
             version = MaterialVersion.unknown
@@ -267,10 +288,14 @@ final class MaterialsViewModel: ObservableObject {
         }
     }
 
-    private func resolveColorNames() async {
+    /// - Parameter generation: the family these names belong to, when the caller has one. A name
+    ///   resolution that finishes after the user has switched families must not repaint the new
+    ///   family's rows with the old one's colour names.
+    private func resolveColorNames(for generation: PrinterType? = nil) async {
         let hexes = rows.map(\.colorHex).filter { !$0.isEmpty }
         guard !hexes.isEmpty else { return }
         let names = await resolver.names(forHexes: hexes)
+        if let generation, printerType != generation { return }
         guard !names.isEmpty else { return }
         rows = rows.map { row in
             var copy = row

@@ -21,8 +21,26 @@ public final class MockTransport: APDUTransport {
     public var uid: [UInt8]
     /// Sectors listed here refuse every key, modelling the locked sector 1 seen on real hardware.
     public var unauthenticatableSectors: Set<Int> = []
+    /// Blocks listed here answer `6A 82` to a read even once their sector has authenticated,
+    /// modelling a card that opens but will not hand a block back.
+    public var unreadableBlocks: Set<Int> = []
     /// Every APDU received, for assertions about command sequences.
     public private(set) var log: [[UInt8]] = []
+
+    // MARK: - Transport fault injection
+    //
+    // A card lifted off the antenna mid-sequence is NOT a wrong key: PC/SC reports it as a status
+    // code and `transmit` throws, where a wrong key comes back as a perfectly successful exchange
+    // carrying `69 82`. Code that cannot tell the two apart sends the user hunting for a key
+    // problem, so the mock has to be able to produce both.
+
+    /// Once this many APDUs have been received, every further `transmit` throws `transportError`
+    /// instead of answering. Nil disables the fault.
+    public var failTransmitsAfter: Int?
+    /// The error `failTransmitsAfter` injects. Defaults to a dropped card.
+    public var transportError: Error = PCSCError.noCard
+    /// When set, `reset()` throws this instead of clearing the session.
+    public var resetError: Error?
 
     /// Number of times `reset()` has been called, for asserting recovery behaviour.
     public private(set) var resetCount = 0
@@ -34,6 +52,7 @@ public final class MockTransport: APDUTransport {
     private var authenticatedSector: Int?
 
     public func reset() throws {
+        if let resetError { throw resetError }
         resetCount += 1
         sessionPoisoned = false
         authenticatedSector = nil
@@ -68,6 +87,9 @@ public final class MockTransport: APDUTransport {
 
     public func transmit(_ apdu: [UInt8]) throws -> APDUResponse {
         log.append(apdu)
+        // The APDU is logged first: a transport failure still consumed an exchange, and tests
+        // count exchanges to place the fault.
+        if let limit = failTransmitsAfter, log.count > limit { throw transportError }
         guard apdu.count >= 4, apdu[0] == 0xFF else { return fail(0x6D, 0x00) }
 
         // A poisoned session rejects everything except loading a key and resetting, exactly as
@@ -114,6 +136,8 @@ public final class MockTransport: APDUTransport {
             let block = Int(apdu[3])
             guard block < MifareClassicCard.blockCount else { return fail(0x6A, 0x82) }
             guard authenticatedSector == MifareClassicCard.sector(ofBlock: block) else { return fail(0x69, 0x82) }
+            // An authenticated sector whose block still refuses to come back.
+            if unreadableBlocks.contains(block) { return fail(0x6A, 0x82) }
             return APDUResponse(data: blocks[block], sw1: 0x90, sw2: 0x00)
 
         case 0xD6:  // Update binary

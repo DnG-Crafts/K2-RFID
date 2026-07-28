@@ -164,8 +164,20 @@ final class ReaderMonitor: ObservableObject {
 
     /// The current hardware state. Drives every empty state in `TagView`.
     @Published private(set) var state: ReaderState = .starting
-    /// True while a card operation (read/write/dump) holds the reader.
+    /// True while at least one card operation (read/write/dump) holds the reader.
+    ///
+    /// Derived from ``busyDepth`` rather than set directly. It used to be an independent `Bool`,
+    /// which was wrong the moment two ``withCard(_:)`` calls overlapped — and they do overlap: the
+    /// Tag Memory window auto-dumps on `insertionCount` while the Tag screen auto-writes the same
+    /// arrival. Whichever finished first cleared the flag and let presence polling resume
+    /// underneath the other, which is exactly the field churn `pollSync` documents as the thing to
+    /// avoid.
     @Published private(set) var isBusy = false
+    /// How many ``withCard(_:)`` calls are currently in flight. Zero means the reader is free.
+    ///
+    /// Exposed (read-only) because "is the reader held" and "by how many things" are different
+    /// questions, and only the second one can be asserted in a test.
+    @Published private(set) var busyDepth = 0
     /// When the state last changed. Used to show "as of" in the reader inspector.
     @Published private(set) var lastChange: Date = .now
     /// Rises each time a card is newly seen. Views observe it to auto-run "read on insert".
@@ -210,10 +222,17 @@ final class ReaderMonitor: ObservableObject {
     /// Stops polling and releases the PC/SC context. Called from `applicationWillTerminate` and
     /// on scene teardown — the Windows app hard-exits with `Environment.Exit(0)` and never
     /// releases its context (`MainForm.cs:928-931`); that is one of the listed non-goals.
+    ///
+    /// The release is **synchronous**, and has to be. It used to be a fire-and-forget
+    /// `Task { await engine.shutdown() }`, which is a promise made to a process that is about to
+    /// stop existing: `applicationWillTerminate` returns, AppKit exits, and the task is never
+    /// scheduled — so the `SCARDCONTEXT` was leaked on every quit, which is precisely the
+    /// non-goal being avoided. Blocking the main thread here is bounded by whatever card operation
+    /// is on the queue and is exactly what "release it before we go" costs.
     func stop() {
         loop?.cancel()
         loop = nil
-        Task { await engine.shutdown() }
+        engine.shutdownSync()
     }
 
     /// Forces an immediate poll, and rebuilds the PC/SC context first.
@@ -260,13 +279,52 @@ final class ReaderMonitor: ObservableObject {
     func withCard<T>(
         _ body: @escaping (CardSession, CardIdentity) throws -> T
     ) async throws -> T {
-        isBusy = true
-        defer { isBusy = false }
+        beginCardOperation()
+        defer { endCardOperation() }
         let result = try await engine.performOnCard(body)
         // The probe inside `performOnCard` is authoritative and cheaper than waiting a tick.
         apply(.cardPresent(result.identity))
         return result.value
     }
+
+    /// Claims the reader for one card operation. Re-entrant: the count, not a flag, is what
+    /// decides whether polling may resume.
+    private func beginCardOperation() {
+        busyDepth += 1
+        isBusy = true
+    }
+
+    /// Releases one claim. Polling resumes only when the last one goes.
+    private func endCardOperation() {
+        busyDepth = max(0, busyDepth - 1)
+        isBusy = busyDepth > 0
+    }
+
+#if DEBUG
+    // MARK: Test seams
+    //
+    // Debug-only, so the shipped app (`Tools/make-app.sh` builds release) does not carry them.
+    // Nothing in the app calls either one.
+
+    /// Runs `body` with the reader claimed, exactly as ``withCard(_:)`` does, but without any
+    /// PC/SC involvement — which is all the depth counter needs in order to be asserted.
+    ///
+    /// The alternative, making `withCard` itself fakeable, would put a protocol between the UI and
+    /// the single place PC/SC serialisation is enforced. That is a worse trade than this.
+    func withReaderClaimed<T>(_ body: () async throws -> T) async rethrows -> T {
+        beginCardOperation()
+        defer { endCardOperation() }
+        return try await body()
+    }
+
+    /// Publishes `state` as though a poll had produced it, including the insertion bookkeeping.
+    ///
+    /// This is what lets the card lifecycle — arrival, removal, swap — be driven with no reader
+    /// attached, which is exactly the lifecycle whose bookkeeping used to break.
+    func injectStateForTesting(_ state: ReaderState) {
+        apply(state)
+    }
+#endif
 }
 
 // MARK: - Engine
@@ -324,18 +382,30 @@ private final class PCSCEngine: @unchecked Sendable {
     func invalidateContext() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
-                self.context = nil
-                self.contextFailure = nil
-                self.knownCard = nil
-                self.emptyPolls = 0
-                self.cachedNames = []
-                self.ticksSinceNameRefresh = .max
+                self.releaseSync()
                 continuation.resume()
             }
         }
     }
 
-    func shutdown() async { await invalidateContext() }
+    /// Releases the context and blocks until it is gone.
+    ///
+    /// The only correct shape for termination: an `async` shutdown at quit is a task that never
+    /// runs. `queue.sync` cannot deadlock here because nothing on `queue` ever waits on the main
+    /// thread — the continuations it resumes are enqueued, not awaited.
+    func shutdownSync() {
+        queue.sync { self.releaseSync() }
+    }
+
+    /// Must be called on `queue`.
+    private func releaseSync() {
+        context = nil
+        contextFailure = nil
+        knownCard = nil
+        emptyPolls = 0
+        cachedNames = []
+        ticksSinceNameRefresh = .max
+    }
 
     func performOnCard<T>(
         _ body: @escaping (CardSession, CardIdentity) throws -> T

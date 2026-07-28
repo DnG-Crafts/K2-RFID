@@ -277,27 +277,33 @@ let materialDatabaseTests = TestSuite(name: "Material database", cases: [
         t.equal(db.isLoaded, false)
     },
 
+    // CHANGED EXPECTATION. A missing identity field used to throw out of `decode` and take the
+    // whole envelope with it. The record is still rejected — that has not changed, and it still
+    // names the missing key — but the rejection is now scoped to the one record and reported in
+    // `result.recordFailures`, so 97 good records still load. See IntegrityFixTests for the
+    // survives-a-bad-record cases.
     test("a record missing a required identity field is rejected") { t in
         let noID = """
         {"brand":"Creality","name":"Hyper PLA","meterialType":"PLA","density":1.24,"diameter":"1.75"}
         """
-        t.throwsError("decoding a base with no id") {
-            _ = try MaterialDatabase.decode(envelope(record(base: noID)))
-        }
-        do {
-            _ = try MaterialDatabase.decode(envelope(record(base: noID)))
-        } catch let error as MaterialDatabaseError {
-            guard case let .malformed(detail) = error else {
-                t.expect(false, "expected .malformed, got \(error)"); return
-            }
-            t.expect(detail.contains("id"), "the message should name the missing key: \(detail)")
-        }
+        let file = try MaterialDatabase.decode(envelope(record(base: noID)))
+        t.equal(file.result.list.count, 0, "the bad record must not be in the catalogue")
+        guard let failure = t.unwrap(file.recordFailures.first, "record failure") else { return }
+        t.equal(failure.index, 0)
+        t.expect(failure.reason.contains("id"), "the message should name the missing key: \(failure.reason)")
     },
 
+    // CHANGED EXPECTATION, same reason: reported per record rather than fatal for the file.
+    // `kvParam`'s strictness itself is unchanged and deliberate — every one of the 12 082 values
+    // in the shipped databases is a JSON string, so a number there means the file is not what we
+    // think it is, and coercing it would lose the distinction between "190" and 190 on the way
+    // back out to the printer.
     test("a non-string kvParam value is reported, not coerced") { t in
-        t.throwsError("decoding a numeric kvParam value") {
-            _ = try MaterialDatabase.decode(envelope(record(kvParam: #"{"nozzle_temperature":220}"#)))
-        }
+        let file = try MaterialDatabase.decode(envelope(record(kvParam: #"{"nozzle_temperature":220}"#)))
+        t.equal(file.result.list.count, 0, "the record is still refused, not coerced")
+        t.equal(file.recordFailures.count, 1)
+        t.expect(file.recordFailures.first?.reason.contains("kvParam") == true,
+                 "the message should name kvParam: \(file.recordFailures.first?.reason ?? "")")
     },
 
     test("an envelope with no result is rejected") { t in

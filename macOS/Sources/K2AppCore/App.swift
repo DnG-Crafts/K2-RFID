@@ -19,13 +19,26 @@ final class AppEnvironment: ObservableObject {
     let materialsModel: MaterialsViewModel
     let printerModel: PrinterViewModel
 
+    /// Which sidebar destination the detail column is showing.
+    ///
+    /// It used to be `@State` inside `RootView`, which made it unreachable from the menu bar — and
+    /// the Tag menu is global. ⇧⌘W pressed on the Materials screen built a write plan whose
+    /// confirmation sheet lives in `TagView`, a view that was not on screen: the tag was read, the
+    /// arming was spent, `pendingPlan` was set, nothing appeared, and auto-write was then blocked
+    /// for as long as that invisible plan stayed pending. A command that needs a screen has to be
+    /// able to bring that screen up.
+    @Published var sidebarSelection: SidebarItem = .tag
+
     init() {
         let monitor = ReaderMonitor()
         let toasts = ToastCenter()
+        let settings = AppSettings()
         self.monitor = monitor
         self.toasts = toasts
-        self.settings = AppSettings()
-        self.tagModel = TagViewModel(monitor: monitor, toasts: toasts)
+        self.settings = settings
+        // Settings are held by the tag model, not passed per-call, because the card subscription
+        // that drives auto-write now lives in the model and has no view to ask.
+        self.tagModel = TagViewModel(monitor: monitor, toasts: toasts, settings: settings)
         // Falling back to a temporary directory keeps the app usable (and the failure visible
         // in the screens' own error states) rather than trapping at launch.
         let storage = (try? MaterialStorage.applicationSupport())
@@ -40,12 +53,16 @@ final class AppEnvironment: ObservableObject {
 
 // MARK: - App
 
-@main
-struct K2RFIDApp: App {
+/// The scene graph. `@main` lives in the `K2RFID` executable target rather than here, because a
+/// target containing `@main` cannot be depended upon — and without a dependency the UI state
+/// machine could not be unit-tested at all. See Package.swift.
+public struct K2RFIDApp: App {
+    public init() {}
+
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var env = AppEnvironment()
 
-    var body: some Scene {
+    public var body: some Scene {
         WindowGroup("CFS RFID") {
             RootView(env: env)
                 .frame(minWidth: Theme.windowMinWidth, minHeight: Theme.windowMinHeight)
@@ -56,10 +73,10 @@ struct K2RFIDApp: App {
         // macOS. Content-min-size resizability keeps a sensible floor and no ceiling.
         .windowResizability(.contentMinSize)
         .defaultSize(width: Theme.windowIdealWidth, height: Theme.windowIdealHeight)
-        // The two observed objects are passed individually rather than as `env`: `AppEnvironment`
-        // publishes nothing, so observing it would leave the menu items' `disabled` state frozen
-        // at whatever it was when the menu bar was first built.
-        .commands { K2Commands(monitor: env.monitor, tagModel: env.tagModel) }
+        // The monitor and the tag model are observed individually as well as through `env`: the
+        // menu items' `disabled` state depends on *their* publishers, and observing only the
+        // environment would leave it frozen at whatever it was when the menu bar was built.
+        .commands { K2Commands(env: env, monitor: env.monitor, tagModel: env.tagModel) }
 
         // Tag Memory is a reference view you keep open next to the main window, not a sheet.
         // The Windows author gave `TagMemoryForm` its own taskbar entry — the same instinct.
@@ -85,6 +102,7 @@ struct K2RFIDApp: App {
 /// Every sidebar action is also a menu item, so the whole app is reachable from the keyboard.
 /// ⌘W is deliberately left to "Close Window"; the write command takes ⇧⌘W as §8.1 suggests.
 struct K2Commands: Commands {
+    @ObservedObject var env: AppEnvironment
     @ObservedObject var monitor: ReaderMonitor
     @ObservedObject var tagModel: TagViewModel
     @Environment(\.openWindow) private var openWindow
@@ -95,12 +113,17 @@ struct K2Commands: Commands {
 
         CommandMenu("Tag") {
             Button("Read Tag") {
+                env.sidebarSelection = .tag
                 Task { await tagModel.read() }
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(!tagModel.canRead)
 
             Button("Write Tag…") {
+                // The sheet this raises lives in `TagView`, so bring `TagView` up first. Without
+                // this the plan was built against a screen that did not exist, and the pending
+                // plan then blocked auto-write until something else cleared it.
+                env.sidebarSelection = .tag
                 Task { await tagModel.prepareWrite() }
             }
             .keyboardShortcut("w", modifiers: [.command, .shift])

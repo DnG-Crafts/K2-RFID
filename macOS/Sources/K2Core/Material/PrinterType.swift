@@ -124,6 +124,19 @@ public enum PrinterType: String, CaseIterable, Codable, Hashable, Sendable {
         return nil
     }
 
+    /// The normalisation half of ``init(identifying:)``, exposed so the printer-transport layer
+    /// (`PrinterFamily`, which has one extra family this enum does not model) can share exactly
+    /// one tokenisation instead of hand-rolling a second, subtly different one.
+    ///
+    /// Trims, lower-cases, splits on whitespace/underscore, drops a **leading** `creality`
+    /// token, drops a trailing `.json`, and rejoins with single spaces.
+    public static func normalisedName(_ raw: String) -> String { normalise(raw) }
+
+    /// The first whitespace-separated token of ``normalisedName(_:)``, or `""`.
+    public static func leadingToken(of raw: String) -> String {
+        String(normalisedName(raw).split(separator: " ").first ?? "")
+    }
+
     private static func normalise(_ raw: String) -> String {
         var tokens = raw
             .lowercased()

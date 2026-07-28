@@ -42,5 +42,16 @@ let exitCode = TestDriver.run([
     printerUpdateTests,
     crealityCloudTests,
     credentialStoreTests,
+    integrityFixTests,
+
+    // Reader robustness (code-review fixes)
+    readerRobustnessTests,
+
+    // UI state machine (code-review fixes)
+    spoolDraftTests,
+    tagCascadeTests,
+    tagAutoWriteStateTests,
+    tagArrivalTests,
+    readerMonitorBusyTests,
 ])
 exit(exitCode)

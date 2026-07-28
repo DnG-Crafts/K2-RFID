@@ -113,7 +113,16 @@ struct AnyCodingKey: CodingKey {
 /// All 18 keys are present in all 133 shipped records across `db/k1.json`, `db/k2.json` and
 /// `db/hi.json`, with consistent JSON types. They are nevertheless decoded defensively: only the
 /// four identity strings are required, everything else falls back to a documented default, so a
-/// single odd record from a printer cannot take the whole catalogue down.
+/// record that is merely *sparse* still loads.
+///
+/// ## Sparse records are re-encoded sparse
+///
+/// A fallback is a reading convenience, never a fact about the printer. `minTemp` absent means
+/// "this record does not say", and the decoder's `0` is a placeholder — but ``encode(to:)`` used
+/// to write all 18 keys unconditionally, so a record that arrived without `minTemp`/`maxTemp`/
+/// `density` was written back as `minTemp: 0, maxTemp: 0, density: 0, colors: []` and *that* is
+/// what got uploaded to a printer as real settings. ``presentKeys`` records which keys the source
+/// actually carried; `encode` re-emits only those, plus any the caller has since assigned.
 ///
 /// Traps this type exists to get right (SPEC/02-material-db.md §9.2):
 /// - `diameter` is a **String** (`"1.75"`) while `density` is a **number** (`1.24`). Easy to swap.
@@ -132,33 +141,51 @@ public struct MaterialBase: Codable, Hashable, Sendable {
     /// `base.meterialType` (sic) — the polymer family, e.g. `PLA`, `PETG-CF`.
     public var materialType: String
     /// Hex RGB strings with a `#` prefix, lower-case. Always exactly one element in shipped data.
-    public var colors: [String]
+    public var colors: [String] { didSet { markPresent(.colors) } }
     /// g/cm³. A JSON **number**.
-    public var density: Double
+    public var density: Double { didSet { markPresent(.density) } }
     /// mm. A JSON **string** — always `"1.75"` in shipped data.
-    public var diameter: String
-    public var costPerMeter: Int
-    public var weightPerMeter: Int
+    public var diameter: String { didSet { markPresent(.diameter) } }
+    public var costPerMeter: Int { didSet { markPresent(.costPerMeter) } }
+    public var weightPerMeter: Int { didSet { markPresent(.weightPerMeter) } }
     /// UI sort weight, descending. Not unique — `4910` is duplicated in all three shipped files.
-    public var rank: Int
+    public var rank: Int { didSet { markPresent(.rank) } }
     /// °C nozzle minimum.
-    public var minTemp: Int
+    public var minTemp: Int { didSet { markPresent(.minTemp) } }
     /// °C nozzle maximum.
-    public var maxTemp: Int
-    public var isSoluble: Bool
-    public var isSupport: Bool
+    public var maxTemp: Int { didSet { markPresent(.maxTemp) } }
+    public var isSoluble: Bool { didSet { markPresent(.isSoluble) } }
+    public var isSupport: Bool { didSet { markPresent(.isSupport) } }
     /// Units unresolved — only `0` and `40` observed and no code reads it (SPEC/02 OPEN QUESTION 1).
-    public var shrinkageRate: Int
+    public var shrinkageRate: Int { didSet { markPresent(.shrinkageRate) } }
     /// °C glass transition.
-    public var softeningTemp: Int
-    public var dryingTemp: Int
+    public var softeningTemp: Int { didSet { markPresent(.softeningTemp) } }
+    public var dryingTemp: Int { didSet { markPresent(.dryingTemp) } }
     /// Hours.
-    public var dryingTime: Int
+    public var dryingTime: Int { didSet { markPresent(.dryingTime) } }
 
     /// Keys present in the source JSON that this struct does not model, preserved verbatim so a
     /// decode/encode cycle is loss-free. Printer captures carry `createTime`, `status` and
     /// `userInfo` here (the Windows cloud path strips them, `Utils.cs:867`).
     public var additionalFields: [String: JSONValue]
+
+    /// Which of the 18 modelled keys ``encode(to:)`` will write.
+    ///
+    /// Seeded from the source JSON on decode (so a sparse record stays sparse — see the type
+    /// doc) and to *all* keys for a record built in memory (a hand-built record has no absent
+    /// keys, only values). Property observers add a key the moment it is assigned, so editing
+    /// `minTemp` on a record that lacked it does write it out. The four identity keys are
+    /// always present: the decoder requires them.
+    public private(set) var presentKeys: Set<String>
+
+    /// Every modelled key. The default ``presentKeys`` for an in-memory record.
+    public static let allModelledKeys: Set<String> = Set(CodingKeys.allCases.map(\.rawValue))
+
+    /// The four identity keys the decoder requires and the encoder therefore always writes.
+    public static let requiredKeys: Set<String> = Set(
+        [CodingKeys.id, .brand, .name, .materialType].map(\.rawValue))
+
+    private mutating func markPresent(_ key: CodingKeys) { presentKeys.insert(key.rawValue) }
 
     public init(id: String, brand: String, name: String, materialType: String,
                 colors: [String] = ["#ffffff"], density: Double = 1.24, diameter: String = "1.75",
@@ -167,7 +194,10 @@ public struct MaterialBase: Codable, Hashable, Sendable {
                 isSoluble: Bool = false, isSupport: Bool = false,
                 shrinkageRate: Int = 0, softeningTemp: Int = 0,
                 dryingTemp: Int = 0, dryingTime: Int = 0,
-                additionalFields: [String: JSONValue] = [:]) {
+                additionalFields: [String: JSONValue] = [:],
+                presentKeys: Set<String> = MaterialBase.allModelledKeys) {
+        // Assigned last, below: property observers must not widen an explicitly narrowed set.
+        self.presentKeys = []
         self.id = id
         self.brand = brand
         self.name = name
@@ -187,6 +217,8 @@ public struct MaterialBase: Codable, Hashable, Sendable {
         self.dryingTemp = dryingTemp
         self.dryingTime = dryingTime
         self.additionalFields = additionalFields
+        self.presentKeys = presentKeys.intersection(MaterialBase.allModelledKeys)
+            .union(MaterialBase.requiredKeys)
     }
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
@@ -201,6 +233,13 @@ public struct MaterialBase: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyCodingKey.self)
         func key(_ k: CodingKeys) -> AnyCodingKey { AnyCodingKey(stringValue: k.rawValue) }
+        // A key counts as present when the source object carries it at all — including
+        // explicitly as `null`, which `decodeIfPresent` reports as nil. `allKeys` is the honest
+        // source of truth for "what did this record actually say". Applied at the very end of
+        // this initializer, so the assignments in between cannot widen it.
+        let sourceKeys = Set(c.allKeys.map(\.stringValue))
+        presentKeys = []
+
         func raw(_ k: CodingKeys) throws -> JSONValue? { try c.decodeIfPresent(JSONValue.self, forKey: key(k)) }
         func string(_ k: CodingKeys) throws -> String? { try raw(k)?.stringValue }
         func int(_ k: CodingKeys, _ fallback: Int) throws -> Int { try raw(k)?.intValue ?? fallback }
@@ -238,39 +277,48 @@ public struct MaterialBase: Codable, Hashable, Sendable {
         dryingTemp = try int(.dryingTemp, 0)
         dryingTime = try int(.dryingTime, 0)
 
-        let modelled = Set(CodingKeys.allCases.map(\.rawValue))
+        let modelled = MaterialBase.allModelledKeys
         var extras: [String: JSONValue] = [:]
         for k in c.allKeys where !modelled.contains(k.stringValue) {
             extras[k.stringValue] = try c.decode(JSONValue.self, forKey: k)
         }
         additionalFields = extras
+
+        presentKeys = modelled.intersection(sourceKeys).union(MaterialBase.requiredKeys)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyCodingKey.self)
         func key(_ k: CodingKeys) -> AnyCodingKey { AnyCodingKey(stringValue: k.rawValue) }
-        try c.encode(id, forKey: key(.id))
-        try c.encode(brand, forKey: key(.brand))
-        try c.encode(name, forKey: key(.name))
-        try c.encode(materialType, forKey: key(.materialType))
-        try c.encode(colors, forKey: key(.colors))
-        try c.encode(density, forKey: key(.density))
-        try c.encode(diameter, forKey: key(.diameter))
-        try c.encode(costPerMeter, forKey: key(.costPerMeter))
-        try c.encode(weightPerMeter, forKey: key(.weightPerMeter))
-        try c.encode(rank, forKey: key(.rank))
-        try c.encode(minTemp, forKey: key(.minTemp))
-        try c.encode(maxTemp, forKey: key(.maxTemp))
-        try c.encode(isSoluble, forKey: key(.isSoluble))
-        try c.encode(isSupport, forKey: key(.isSupport))
-        try c.encode(shrinkageRate, forKey: key(.shrinkageRate))
-        try c.encode(softeningTemp, forKey: key(.softeningTemp))
-        try c.encode(dryingTemp, forKey: key(.dryingTemp))
-        try c.encode(dryingTime, forKey: key(.dryingTime))
+        /// Writes `value` only if the source carried this key, or the caller has since set it.
+        /// See ``presentKeys`` — emitting a fallback would fabricate a printer setting.
+        func emit<T: Encodable>(_ value: T, _ k: CodingKeys) throws {
+            guard presentKeys.contains(k.rawValue) else { return }
+            try c.encode(value, forKey: key(k))
+        }
+        // The four identity keys are required on decode and so are always in `presentKeys`;
+        // they go through the same gate purely so there is one rule, not two.
+        try emit(id, .id)
+        try emit(brand, .brand)
+        try emit(name, .name)
+        try emit(materialType, .materialType)
+        try emit(colors, .colors)
+        try emit(density, .density)
+        try emit(diameter, .diameter)
+        try emit(costPerMeter, .costPerMeter)
+        try emit(weightPerMeter, .weightPerMeter)
+        try emit(rank, .rank)
+        try emit(minTemp, .minTemp)
+        try emit(maxTemp, .maxTemp)
+        try emit(isSoluble, .isSoluble)
+        try emit(isSupport, .isSupport)
+        try emit(shrinkageRate, .shrinkageRate)
+        try emit(softeningTemp, .softeningTemp)
+        try emit(dryingTemp, .dryingTemp)
+        try emit(dryingTime, .dryingTime)
 
         // Unmodelled keys last, and never allowed to shadow a modelled one.
-        let modelled = Set(CodingKeys.allCases.map(\.rawValue))
-        for (k, v) in additionalFields where !modelled.contains(k) {
+        for (k, v) in additionalFields where !MaterialBase.allModelledKeys.contains(k) {
             try c.encode(v, forKey: AnyCodingKey(stringValue: k))
         }
     }
@@ -370,6 +418,10 @@ public struct Filament: Codable, Hashable, Identifiable, Sendable {
         // Strict `[String: String]`: every one of the 12 082 values in the shipped databases is a
         // JSON string, so a non-string here means the file is not what we think it is. Reporting it
         // beats coercing it and losing the distinction between `"190"` and `190` on the way out.
+        // This strictness is deliberate and stays. What changed is its blast radius:
+        // `MaterialDatabaseFile.Result` decodes `list` element-wise, so a throw here costs the
+        // caller this one record — reported in `result.recordFailures` — rather than the whole
+        // catalogue. Same for `nozzleDiameter`, `colors`, and the four required identity strings.
         kvParam = try c.decodeIfPresent([String: String].self, forKey: key(.kvParam)) ?? [:]
         base = try c.decode(MaterialBase.self, forKey: key(.base))
 

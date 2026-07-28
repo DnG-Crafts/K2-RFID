@@ -82,8 +82,12 @@ struct RootView: View {
 
     /// Remembered per scene, so reopening the window lands where you left it.
     @SceneStorage("sidebarSelection") private var storedSelection: String?
-    @State private var selection: SidebarItem = .tag
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    /// The selection itself lives on ``AppEnvironment``, not in this view's `@State`: the Tag menu
+    /// is global and some of its commands (⇧⌘W) only make sense with the Tag screen showing, so
+    /// something outside the view hierarchy has to be able to select it.
+    private var selection: Binding<SidebarItem> { $env.sidebarSelection }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -97,15 +101,15 @@ struct RootView: View {
         .toast(env.toasts)
         .onAppear {
             if let stored = storedSelection, let item = SidebarItem(rawValue: stored) {
-                selection = item
+                env.sidebarSelection = item
             }
             env.monitor.start()
         }
-        .onChange(of: selection) { _, new in storedSelection = new.rawValue }
+        .onChange(of: env.sidebarSelection) { _, new in storedSelection = new.rawValue }
     }
 
     private var sidebar: some View {
-        List(selection: $selection) {
+        List(selection: selection) {
             ForEach(SidebarItem.Group.allCases) { group in
                 Section(group.rawValue) {
                     ForEach(group.items) { item in
@@ -127,7 +131,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var detail: some View {
-        switch selection {
+        switch env.sidebarSelection {
         case .tag:
             TagView(monitor: env.monitor, model: env.tagModel, settings: env.settings)
         case .reader:

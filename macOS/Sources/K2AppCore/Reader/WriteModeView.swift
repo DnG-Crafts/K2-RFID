@@ -500,6 +500,11 @@ struct AutoWriteCard: View {
             return "Not ready — \(issue)"
         case let .busy(label):
             return label
+        case let .deferred(reason):
+            return "Seen — the tag on the reader will be written as soon as \(reason)."
+        case .unsupportedTag:
+            return "The tag on the reader is not one this app can write. Lift it and present a "
+                 + "MIFARE Classic 1K tag with a 4-byte UID."
         case .armed:
             return monitor.state.card == nil
                 ? "Ready — present a tag to write."
@@ -519,6 +524,10 @@ struct AutoWriteCard: View {
             StatusPill(symbol: "exclamationmark.circle.fill", text: "Not ready", tone: .caution)
         case .busy:
             StatusPill(symbol: "hourglass", text: "Working", tone: .active, isBusy: true)
+        case .deferred:
+            StatusPill(symbol: "clock.fill", text: "Queued", tone: .active)
+        case .unsupportedTag:
+            StatusPill(symbol: "questionmark.circle.fill", text: "Unsupported tag", tone: .caution)
         case .armed:
             StatusPill(symbol: "bolt.fill", text: "Ready", tone: .good)
         case .handled:

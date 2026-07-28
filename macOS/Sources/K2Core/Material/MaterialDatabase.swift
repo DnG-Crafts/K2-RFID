@@ -42,10 +42,58 @@ extension MaterialDatabaseError: LocalizedError {
 
 // MARK: - Wire envelope
 
+/// One `result.list` element that could not be decoded, and why.
+///
+/// Never written back: a record we could not read is a record we cannot re-emit faithfully, and
+/// guessing at it is exactly the failure mode this whole layer exists to avoid. It is reported so
+/// the UI can say "94 of 98 filaments loaded; 4 were unreadable" instead of showing nothing.
+public struct MaterialRecordFailure: Hashable, Sendable {
+    /// Zero-based position in `result.list` as it appeared in the file.
+    public let index: Int
+    /// Human-readable reason, from the same formatter the envelope errors use.
+    public let reason: String
+
+    public init(index: Int, reason: String) {
+        self.index = index
+        self.reason = reason
+    }
+}
+
+/// Decodes a `Filament` without ever throwing, so one bad element cannot abort the array.
+///
+/// This is the standard shape for element-wise tolerance: `UnkeyedDecodingContainer` only
+/// advances past an element whose `decode` **succeeded**, so catching inside a loop over the
+/// container would spin forever. Wrapping each element in a type whose own decode always
+/// succeeds keeps the container advancing exactly once per element.
+private struct LenientFilament: Decodable {
+    let value: Filament?
+    let failure: String?
+
+    init(from decoder: Decoder) throws {
+        do {
+            value = try Filament(from: decoder)
+            failure = nil
+        } catch let error as DecodingError {
+            value = nil
+            failure = MaterialDatabase.describe(error)
+        } catch {
+            value = nil
+            failure = error.localizedDescription
+        }
+    }
+}
+
 /// The on-disk / on-the-wire form: `{code, msg, reqId, result:{list, count, version}}`.
 ///
 /// `code` and `msg` are never validated — the C# does not check them either (`MatDb.cs:29-49`) and
-/// a future firmware may use them for something we do not want to hard-fail on.
+/// a future firmware may use them for something we do not want to hard-fail on. They are, however,
+/// **preserved**: re-emitting the `0`/`"ok"` defaults over whatever the printer actually said
+/// discards the only diagnostic the envelope carries.
+///
+/// Both this type and ``Result`` carry an `additionalFields` catch-all, for the same reason
+/// ``Filament`` and ``MaterialBase`` do: `Codable` silently drops any key it does not model, so a
+/// firmware that starts sending a new envelope-level or `result`-level key would have it stripped
+/// on the next save — and that save is uploaded to the printer.
 public struct MaterialDatabaseFile: Codable, Hashable, Sendable {
     public var code: Int
     public var msg: String
@@ -57,7 +105,15 @@ public struct MaterialDatabaseFile: Codable, Hashable, Sendable {
     public var reqId: String
     public var result: Result
 
+    /// Envelope-level keys this struct does not model, preserved verbatim.
+    public var additionalFields: [String: JSONValue]
+
+    public enum CodingKeys: String, CodingKey, CaseIterable {
+        case code, msg, reqId, result
+    }
+
     public struct Result: Codable, Hashable, Sendable {
+        /// The records that decoded. See ``recordFailures`` for the ones that did not.
         public var list: [Filament]
         /// Recomputed from `list.count` on every save, so it is authoritative afterwards even if
         /// the source file disagreed.
@@ -65,35 +121,108 @@ public struct MaterialDatabaseFile: Codable, Hashable, Sendable {
         /// Unix epoch seconds **as a String**. See ``MaterialVersion``.
         public var version: String
 
-        public init(list: [Filament], count: Int? = nil, version: String = MaterialVersion.unknown) {
+        /// `result`-level keys this struct does not model, preserved verbatim.
+        public var additionalFields: [String: JSONValue]
+
+        /// Elements of `result.list` that failed to decode, in file order.
+        ///
+        /// Not part of the wire format and never encoded. See ``MaterialRecordFailure``.
+        public var recordFailures: [MaterialRecordFailure]
+
+        public enum CodingKeys: String, CodingKey, CaseIterable {
+            case list, count, version
+        }
+
+        public init(list: [Filament], count: Int? = nil, version: String = MaterialVersion.unknown,
+                    additionalFields: [String: JSONValue] = [:],
+                    recordFailures: [MaterialRecordFailure] = []) {
             self.list = list
             self.count = count ?? list.count
             self.version = version
+            self.additionalFields = additionalFields
+            self.recordFailures = recordFailures
         }
 
         public init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            list = try c.decodeIfPresent([Filament].self, forKey: .list) ?? []
-            count = try c.decodeIfPresent(Int.self, forKey: .count) ?? list.count
-            version = try c.decodeIfPresent(String.self, forKey: .version) ?? MaterialVersion.unknown
+            let c = try decoder.container(keyedBy: AnyCodingKey.self)
+            func key(_ k: CodingKeys) -> AnyCodingKey { AnyCodingKey(stringValue: k.rawValue) }
+
+            // Element-wise, so one odd record from a printer cannot take the whole catalogue
+            // down. Decoding `list` as a single `[Filament]` meant a lone bad element — a
+            // `colors` that is a bare string, a numeric `kvParam` value, a `base` with no `id` —
+            // aborted the array and the user's entire catalogue refused to load.
+            let elements = try c.decodeIfPresent([LenientFilament].self, forKey: key(.list)) ?? []
+            list = elements.compactMap(\.value)
+            recordFailures = elements.enumerated().compactMap { index, element in
+                element.failure.map { MaterialRecordFailure(index: index, reason: $0) }
+            }
+
+            // `count` is the file's own claim and is preserved as read; `save()` recomputes it.
+            count = try c.decodeIfPresent(Int.self, forKey: key(.count)) ?? list.count
+            version = try c.decodeIfPresent(String.self, forKey: key(.version)) ?? MaterialVersion.unknown
+
+            let modelled = Set(CodingKeys.allCases.map(\.rawValue))
+            var extras: [String: JSONValue] = [:]
+            for k in c.allKeys where !modelled.contains(k.stringValue) {
+                extras[k.stringValue] = try c.decode(JSONValue.self, forKey: k)
+            }
+            additionalFields = extras
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: AnyCodingKey.self)
+            func key(_ k: CodingKeys) -> AnyCodingKey { AnyCodingKey(stringValue: k.rawValue) }
+            try c.encode(list, forKey: key(.list))
+            try c.encode(count, forKey: key(.count))
+            try c.encode(version, forKey: key(.version))
+            let modelled = Set(CodingKeys.allCases.map(\.rawValue))
+            for (k, v) in additionalFields where !modelled.contains(k) {
+                try c.encode(v, forKey: AnyCodingKey(stringValue: k))
+            }
         }
     }
 
     public init(list: [Filament] = [], version: String = MaterialVersion.unknown,
-                reqId: String = "0", code: Int = 0, msg: String = "ok") {
+                reqId: String = "0", code: Int = 0, msg: String = "ok",
+                additionalFields: [String: JSONValue] = [:]) {
         self.code = code
         self.msg = msg
         self.reqId = reqId
         self.result = Result(list: list, version: version)
+        self.additionalFields = additionalFields
     }
 
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        code = try c.decodeIfPresent(Int.self, forKey: .code) ?? 0
-        msg = try c.decodeIfPresent(String.self, forKey: .msg) ?? "ok"
-        reqId = try c.decodeIfPresent(String.self, forKey: .reqId) ?? "0"
-        result = try c.decode(Result.self, forKey: .result)
+        let c = try decoder.container(keyedBy: AnyCodingKey.self)
+        func key(_ k: CodingKeys) -> AnyCodingKey { AnyCodingKey(stringValue: k.rawValue) }
+        code = try c.decodeIfPresent(Int.self, forKey: key(.code)) ?? 0
+        msg = try c.decodeIfPresent(String.self, forKey: key(.msg)) ?? "ok"
+        reqId = try c.decodeIfPresent(String.self, forKey: key(.reqId)) ?? "0"
+        result = try c.decode(Result.self, forKey: key(.result))
+
+        let modelled = Set(CodingKeys.allCases.map(\.rawValue))
+        var extras: [String: JSONValue] = [:]
+        for k in c.allKeys where !modelled.contains(k.stringValue) {
+            extras[k.stringValue] = try c.decode(JSONValue.self, forKey: k)
+        }
+        additionalFields = extras
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: AnyCodingKey.self)
+        func key(_ k: CodingKeys) -> AnyCodingKey { AnyCodingKey(stringValue: k.rawValue) }
+        try c.encode(code, forKey: key(.code))
+        try c.encode(msg, forKey: key(.msg))
+        try c.encode(reqId, forKey: key(.reqId))
+        try c.encode(result, forKey: key(.result))
+        let modelled = Set(CodingKeys.allCases.map(\.rawValue))
+        for (k, v) in additionalFields where !modelled.contains(k) {
+            try c.encode(v, forKey: AnyCodingKey(stringValue: k))
+        }
+    }
+
+    /// Every record that failed to decode, in file order. Empty for a clean file.
+    public var recordFailures: [MaterialRecordFailure] { result.recordFailures }
 }
 
 // MARK: - Versioning
@@ -279,8 +408,33 @@ public final class MaterialDatabase {
     public private(set) var version: String = MaterialVersion.unknown
     /// `reqId` as read from the file, preserved on save.
     public private(set) var reqId: String = "0"
+    /// `code` as read from the file, preserved on save. Never interpreted.
+    public private(set) var code: Int = 0
+    /// `msg` as read from the file, preserved on save. Never interpreted.
+    public private(set) var msg: String = "ok"
+    /// Envelope-level keys we do not model, preserved on save.
+    public private(set) var envelopeFields: [String: JSONValue] = [:]
+    /// `result`-level keys we do not model, preserved on save.
+    public private(set) var resultFields: [String: JSONValue] = [:]
+    /// Records in the loaded file that could not be decoded. Empty for a clean file.
+    ///
+    /// Non-empty means the catalogue is **incomplete**: those records are not in ``filaments``
+    /// and a ``save()`` would drop them from the file. A UI should say so before saving.
+    public private(set) var recordFailures: [MaterialRecordFailure] = []
     /// True once ``load()`` has run.
     public private(set) var isLoaded = false
+
+    /// True when the in-memory catalogue differs from what is on disk.
+    ///
+    /// FIX — the write itself was already atomic, but a *failed* write left the mutation sitting
+    /// in ``filaments`` with nothing to mark it unsaved and nothing to undo it, so the UI went on
+    /// showing a filament the disk did not have (and, after a delete, hiding one it did). Every
+    /// mutating operation now sets this; ``save()`` clears it on success and rolls the whole
+    /// in-memory state back to the last persisted snapshot on failure.
+    public private(set) var hasUnsavedChanges = false
+
+    /// The state last known to be on disk, for the rollback in ``save()``.
+    private var persistedState: MaterialDatabaseFile?
 
     public init(printerType: PrinterType,
                 storage: MaterialStorage,
@@ -331,7 +485,8 @@ public final class MaterialDatabase {
         catch { throw MaterialDatabaseError.malformed("encoding failed: \(error)") }
     }
 
-    private static func describe(_ error: DecodingError) -> String {
+    /// Renders a `DecodingError` as one readable line. Shared with the per-record decoder above.
+    static func describe(_ error: DecodingError) -> String {
         func path(_ context: DecodingError.Context) -> String {
             context.codingPath.map(\.stringValue).joined(separator: ".")
         }
@@ -366,6 +521,9 @@ public final class MaterialDatabase {
         catch { throw MaterialDatabaseError.storage("reading \(fileURL.path): \(error.localizedDescription)") }
 
         adopt(try Self.decode(data))
+        // Everything in memory came straight off the disk, so this is the rollback baseline and
+        // there is nothing unsaved.
+        markPersisted()
         return filaments
     }
 
@@ -392,27 +550,77 @@ public final class MaterialDatabase {
     /// caller passes and every caller passes the version last read from the file
     /// (`MainForm.cs:751,778,806`). Local add/edit/delete therefore preserves the version; only an
     /// update from the cloud or a printer moves it, via ``setVersion(_:)``.
+    /// FIX — a failed write used to leave memory and disk disagreeing. The write is atomic, so
+    /// on throw the file still holds the previous contents; the in-memory catalogue is therefore
+    /// rewound to match it and ``hasUnsavedChanges`` is left set, rather than the caller being
+    /// shown a mutation that never landed. See ``hasUnsavedChanges``.
     public func save() throws {
-        try storage.createDirectoryIfNeeded(fileManager: fileManager)
-        let data = try Self.encode(snapshot())
-        do { try data.write(to: fileURL, options: .atomic) }
-        catch { throw MaterialDatabaseError.storage("writing \(fileURL.path): \(error.localizedDescription)") }
+        let file = snapshot()
+        do {
+            try storage.createDirectoryIfNeeded(fileManager: fileManager)
+            let data = try Self.encode(file)
+            do { try data.write(to: fileURL, options: .atomic) }
+            catch {
+                throw MaterialDatabaseError.storage(
+                    "writing \(fileURL.path): \(error.localizedDescription)")
+            }
+        } catch {
+            rollBackToPersistedState()
+            throw error
+        }
+        persistedState = file
+        hasUnsavedChanges = false
+    }
+
+    /// Restores the in-memory state to the last snapshot known to be on disk.
+    ///
+    /// With no baseline — nothing has ever been loaded or saved through this instance — there is
+    /// nothing on disk to agree with, so the in-memory state is left alone and
+    /// ``hasUnsavedChanges`` stays set.
+    private func rollBackToPersistedState() {
+        guard let persistedState else { return }
+        applyState(persistedState)
+        hasUnsavedChanges = true
+    }
+
+    /// Records the current state as the on-disk baseline and clears the dirty flag.
+    private func markPersisted() {
+        persistedState = snapshot()
+        hasUnsavedChanges = false
     }
 
     /// The current state as a wire envelope. `count` is recomputed from the list, as the C# does
-    /// (`MatDb.cs:179`).
+    /// (`MatDb.cs:179`). `code`, `msg`, `reqId` and every unmodelled envelope/`result` key are
+    /// carried straight through from whatever was read.
     public func snapshot() -> MaterialDatabaseFile {
-        var file = MaterialDatabaseFile(list: filaments, version: version, reqId: reqId)
+        var file = MaterialDatabaseFile(list: filaments, version: version, reqId: reqId,
+                                        code: code, msg: msg, additionalFields: envelopeFields)
         file.result.count = filaments.count
+        file.result.additionalFields = resultFields
         return file
     }
 
     /// Replaces the whole catalogue — the cloud/printer merge path's landing point.
+    ///
+    /// Marks the database dirty: adopting a cloud or printer document changes what is in memory
+    /// without touching the disk, so it is by definition unsaved. ``load()`` clears the flag
+    /// afterwards, because there the document *is* the disk.
     public func adopt(_ file: MaterialDatabaseFile) {
+        applyState(file)
+        isLoaded = true
+        hasUnsavedChanges = true
+    }
+
+    /// The shared body of ``adopt(_:)`` and the rollback. Pure state assignment, no flags.
+    private func applyState(_ file: MaterialDatabaseFile) {
         filaments = file.result.list.map(Self.trimIdentity)
         version = file.result.version
         reqId = file.reqId
-        isLoaded = true
+        code = file.code
+        msg = file.msg
+        envelopeFields = file.additionalFields
+        resultFields = file.result.additionalFields
+        recordFailures = file.result.recordFailures
     }
 
     /// `MatDb.cs:41-44` trims id/name/brand/type on load and matches on the trimmed id. Doing it
@@ -455,6 +663,7 @@ public final class MaterialDatabase {
             throw MaterialDatabaseError.duplicateID(record.base.id)
         }
         filaments.append(record)
+        hasUnsavedChanges = true
     }
 
     /// Replaces an existing filament, matched on trimmed id, **in place**.
@@ -475,6 +684,7 @@ public final class MaterialDatabase {
             throw MaterialDatabaseError.notFound(record.base.id)
         }
         filaments[index] = record
+        hasUnsavedChanges = true
     }
 
     /// Adds the filament, or replaces it if its id is already present. This is the cloud/printer
@@ -501,6 +711,7 @@ public final class MaterialDatabase {
             throw MaterialDatabaseError.notFound(key)
         }
         filaments.remove(at: index)
+        hasUnsavedChanges = true
     }
 
     // MARK: Versioning
@@ -512,11 +723,13 @@ public final class MaterialDatabase {
     /// against the in-memory catalogue.
     public func setVersion(_ newVersion: String) {
         version = newVersion
+        hasUnsavedChanges = true
     }
 
     /// Stamps the version to now, for a catalogue this app assembled itself (`Utils.cs:887`).
     public func stampVersionNow(_ date: Date = Date()) {
         version = MaterialVersion.now(date)
+        hasUnsavedChanges = true
     }
 
     /// True when `remoteVersion` is strictly newer than the loaded one — the `UpdateForm.cs:112`

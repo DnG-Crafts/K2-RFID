@@ -68,33 +68,23 @@ struct TagView: View {
             ModeBar(model: model)
         }
         .background(Theme.background)
-        .onChange(of: monitor.state.card) { _, card in
-            model.cardChanged(to: card)
-            Task { await respondToCard(card) }
-        }
-        .onChange(of: monitor.insertionCount) { _, _ in
-            Task { await respondToCard(monitor.state.card) }
-        }
-        // Switching *into* Read with a tag already sitting there reads it — otherwise the screen
-        // would show a tag it is refusing to look at. Note what is deliberately absent: no
-        // auto-*write* call here. Entering Write mode must never write the tag already in hand,
-        // and the surest way to guarantee that is for the mode change to have no write path at
-        // all. (`TagViewModel.mode`'s observer additionally spends that tag's arming.)
-        .onChange(of: model.mode) { _, _ in
-            Task { await model.autoReadIfNeeded(card: monitor.state.card) }
-        }
+        // Deliberately no card `onChange` here any more.
+        //
+        // `RootView.detail` is a `@ViewBuilder switch`, so this view is *destroyed* the moment the
+        // user selects Reader, Materials or Printers — and with it went every arrival, removal and
+        // swap the model needed to keep its bookkeeping straight. The subscription now lives in
+        // `TagViewModel.observeReader()`, for the lifetime of the app rather than the lifetime of
+        // a sidebar selection. The same goes for the mode change, which the model's `mode`
+        // observer drives. What is still absent, and must stay absent, is any auto-*write* path
+        // out of a mode change: entering Write mode never writes the tag already in hand.
         .task {
             await model.prepareCatalog()
-            // Coming back to this screen with a tag already sitting on the reader fires no
-            // `onChange` — the value never changed, the view did. Read it anyway; the UID key
-            // still makes this a no-op if that tag has already been read. Again: read only.
-            await model.autoReadIfNeeded(card: monitor.state.card)
         }
         .task(id: model.draft.colorHex) {
             await model.refreshDraftColorName()
         }
         .sheet(item: $model.pendingPlan) { plan in
-            WriteConfirmationSheet(plan: plan, settings: settings) { confirmed in
+            WriteConfirmationSheet(plan: plan, model: model, settings: settings) { confirmed in
                 if confirmed {
                     Task { await model.commitWrite(plan, allowTrailerWrite: settings.advancedTagOperations) }
                 } else {
@@ -102,15 +92,6 @@ struct TagView: View {
                 }
             }
         }
-    }
-
-    /// The single place a card arrival is turned into work, so read and write can never race each
-    /// other. They are mutually exclusive on mode anyway, but running them in one task rather than
-    /// two makes that structural instead of incidental.
-    private func respondToCard(_ card: CardIdentity?) async {
-        await model.autoReadIfNeeded(card: card)
-        await model.autoWriteIfNeeded(card: card,
-                                      allowTrailerWrite: settings.advancedTagOperations)
     }
 }
 
@@ -417,6 +398,10 @@ private struct ModeBar: View {
 /// message boxes make (`MainForm.cs:657, 802`).
 private struct WriteConfirmationSheet: View {
     let plan: WritePlan
+    /// Observed for one reason: the Write button must not look live while the model is holding the
+    /// reader. `commitWrite` guards on exactly that, and used to return in silence — so a click
+    /// during a ⌘R read did nothing at all and left the sheet sitting there.
+    @ObservedObject var model: TagViewModel
     @ObservedObject var settings: AppSettings
     let completion: (Bool) -> Void
 
@@ -431,8 +416,15 @@ private struct WriteConfirmationSheet: View {
     /// Two independent gates on a trailer write, per D-006: the persistent advanced opt-in, and
     /// this one write's acknowledgement.
     private var canWrite: Bool {
+        guard !model.activity.isRunning else { return false }
         guard plan.requiresTrailerWrite else { return true }
         return trailerAdvancedLocal && trailerAcknowledged
+    }
+
+    /// Why the button is off, in the order the user can act on it.
+    private var blockedReason: String {
+        if model.activity.isRunning { return model.activity.label }
+        return "Allow sector-key writes and confirm the change first"
     }
 
     var body: some View {
@@ -599,9 +591,7 @@ private struct WriteConfirmationSheet: View {
             }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canWrite)
-                .help(canWrite
-                      ? "Writes the values above to the tag"
-                      : "Allow sector-key writes and confirm the change first")
+                .help(canWrite ? "Writes the values above to the tag" : blockedReason)
         }
     }
 }

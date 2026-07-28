@@ -71,59 +71,67 @@ private func jsonObject(_ data: Data) -> [String: Any] {
 let printerModelTests = TestSuite(name: "PrinterModel (SPEC-04 §2, §4)", cases: [
 
     test("K1 family uses /usr/data, everything else uses /mnt/UDISK") { t in
-        t.equal(PrinterModel(profileName: "K1").materialDatabasePath,
+        t.equal(PrinterModel(profileName: "K1")!.materialDatabasePath,
                 "/usr/data/creality/userdata/box/material_database.json", "K1")
-        t.equal(PrinterModel(profileName: "K1 Max").materialDatabasePath,
+        t.equal(PrinterModel(profileName: "K1 Max")!.materialDatabasePath,
                 "/usr/data/creality/userdata/box/material_database.json", "K1 Max")
-        t.equal(PrinterModel(profileName: "K1C").materialDatabasePath,
+        t.equal(PrinterModel(profileName: "K1C")!.materialDatabasePath,
                 "/usr/data/creality/userdata/box/material_database.json", "K1C")
-        t.equal(PrinterModel(profileName: "K2 Plus").materialDatabasePath,
+        t.equal(PrinterModel(profileName: "K2 Plus")!.materialDatabasePath,
                 "/mnt/UDISK/creality/userdata/box/material_database.json", "K2 Plus")
-        t.equal(PrinterModel(profileName: "Hi Combo").materialDatabasePath,
+        t.equal(PrinterModel(profileName: "Hi Combo")!.materialDatabasePath,
                 "/mnt/UDISK/creality/userdata/box/material_database.json", "Hi Combo")
         // OPEN QUESTION #3: the Hi inherits the K2 path by default rather than by verification.
-        t.equal(PrinterModel(profileName: "Hi").family.remoteBaseDirectory,
+        t.equal(PrinterModel(profileName: "Hi")!.family.remoteBaseDirectory,
                 "/mnt/UDISK/creality/userdata/box/", "Hi base dir")
     },
 
-    test("unknown names fall back to the K2 family, matching both existing clients") { t in
-        t.equal(PrinterModel(profileName: "Ender 5").family, .k2)
-        t.equal(PrinterModel(profileName: "").family, .k2)
+    // CHANGED EXPECTATION. This used to assert that an unrecognised name silently became a K2,
+    // "matching both existing clients". That fallback handed an unknown machine K2's root
+    // password and wrote into K2's /mnt/UDISK paths on nothing but a guess, so the classifier is
+    // now total in the honest sense: it says it does not know.
+    test("an unknown name is refused rather than silently becoming a K2") { t in
+        t.equal(PrinterModel(profileName: "Ender 5")?.family, nil)
+        t.equal(PrinterModel(profileName: "")?.family, nil)
+        t.equal(PrinterModel(profileName: "Nebula X")?.family, nil)
+        t.equal(PrinterModel.family(forProfileName: "Ender 5"), nil)
+        // …and a caller who genuinely knows the family can still say so explicitly.
+        t.equal(PrinterModel(profileName: "Nebula X", family: .k2).family, .k2)
     },
 
     test("a leading Creality token is ignored") { t in
-        t.equal(PrinterModel(profileName: "Creality K1 Max").family, .k1)
-        t.equal(PrinterModel(profileName: "CREALITY Hi").family, .hi)
+        t.equal(PrinterModel(profileName: "Creality K1 Max")!.family, .k1)
+        t.equal(PrinterModel(profileName: "CREALITY Hi")!.family, .hi)
     },
 
     test("classification is anchored, unlike the unanchored substring test both clients use") { t in
         // Windows/Android test `name.contains("hi")` FIRST, so any name containing those two
         // letters anywhere picks the Hi password. Anchoring fixes that.
-        t.equal(PrinterModel(profileName: "K1 Max High Flow").family, .k1,
+        t.equal(PrinterModel(profileName: "K1 Max High Flow")!.family, .k1,
                 "contains 'hi' but is a K1")
-        t.equal(PrinterModel(profileName: "K2 Pro Hi-Speed").family, .k2,
+        t.equal(PrinterModel(profileName: "K2 Pro Hi-Speed")!.family, .k2,
                 "contains 'hi' but is a K2")
     },
 
     test("material_option.json path and the K1-family rule") { t in
-        t.equal(PrinterModel(profileName: "K1").materialOptionPath,
+        t.equal(PrinterModel(profileName: "K1")!.materialOptionPath,
                 "/usr/data/creality/userdata/box/material_option.json")
         // Resolution of the Windows/Android divergence (spec OPEN QUESTION #4): Android's
         // substring behaviour wins, so K1 Max and K1C get the file too.
-        t.expect(PrinterModel(profileName: "K1").family.writesMaterialOption, "K1")
-        t.expect(PrinterModel(profileName: "K1 Max").family.writesMaterialOption, "K1 Max")
-        t.expect(PrinterModel(profileName: "K1C").family.writesMaterialOption, "K1C")
-        t.expect(!PrinterModel(profileName: "K2 Plus").family.writesMaterialOption, "K2 Plus")
-        t.expect(!PrinterModel(profileName: "Hi").family.writesMaterialOption, "Hi")
+        t.expect(PrinterModel(profileName: "K1")!.family.writesMaterialOption, "K1")
+        t.expect(PrinterModel(profileName: "K1 Max")!.family.writesMaterialOption, "K1 Max")
+        t.expect(PrinterModel(profileName: "K1C")!.family.writesMaterialOption, "K1C")
+        t.expect(!PrinterModel(profileName: "K2 Plus")!.family.writesMaterialOption, "K2 Plus")
+        t.expect(!PrinterModel(profileName: "Hi")!.family.writesMaterialOption, "Hi")
     },
 
     test("vendor default passwords per family, capitalisation included") { t in
-        t.equal(PrinterModel(profileName: "K1 Max").defaultPassword, "creality_2023", "K1")
-        t.equal(PrinterModel(profileName: "K2 Plus").defaultPassword, "creality_2024", "K2")
-        t.equal(PrinterModel(profileName: "Hi Combo").defaultPassword, "Creality2024", "Hi")
+        t.equal(PrinterModel(profileName: "K1 Max")!.defaultPassword, "creality_2023", "K1")
+        t.equal(PrinterModel(profileName: "K2 Plus")!.defaultPassword, "creality_2024", "K2")
+        t.equal(PrinterModel(profileName: "Hi Combo")!.defaultPassword, "Creality2024", "Hi")
         // i7/creality_2025 exists only in Android (MainActivity.java:1136); Windows has no such
         // branch and would hand an i7 the K2 default.
-        t.equal(PrinterModel(profileName: "i7").defaultPassword, "creality_2025", "i7")
+        t.equal(PrinterModel(profileName: "i7")!.defaultPassword, "creality_2025", "i7")
     },
 
     test("the family can be overridden when the heuristic would guess wrong") { t in
@@ -185,7 +193,13 @@ let sshInvocationTests = TestSuite(name: "SSHTransport invocation (SPEC-04 §11.
             "-l", "root",
             "-o", "BatchMode=no",
             "-o", "NumberOfPasswordPrompts=1",
-            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            // CHANGED EXPECTATION. `keyboard-interactive` used to be offered alongside
+            // `password`. NumberOfPasswordPrompts=1 bounds only the password method, so
+            // keyboard-interactive could invoke the askpass helper a second time — and the FIFO
+            // holds one line, so helper #2 blocked forever holding ssh's stderr pipe open and
+            // wedged the transport. The method is now unreachable, twice over.
+            "-o", "PreferredAuthentications=password",
+            "-o", "KbdInteractiveAuthentication=no",
             "-o", "PubkeyAuthentication=no",
             "-o", "IdentitiesOnly=yes",
             "-o", "UserKnownHostsFile=\"/tmp/k2rfid-test/known_hosts\"",
@@ -554,7 +568,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
     test("K2: database only, then reboot") { t in
         let mock = MockPrinterTransport()
         let service = PrinterService(transport: mock)
-        let model = PrinterModel(profileName: "K2 Plus")
+        let model = PrinterModel(profileName: "K2 Plus")!
 
         let result = try runSync {
             try await service.upload(database: sampleDatabase, to: model)
@@ -571,7 +585,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         let service = PrinterService(transport: mock)
 
         _ = try runSync { try await service.upload(database: sampleDatabase,
-                                                   to: PrinterModel(profileName: "K1")) }
+                                                   to: PrinterModel(profileName: "K1")!) }
 
         t.equal(mock.uploadedPaths, [
             "/usr/data/creality/userdata/box/material_database.json",
@@ -588,7 +602,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         // K1 Max never gets the file even though its database goes to the K1 path.
         let mock = MockPrinterTransport()
         _ = try runSync { try await PrinterService(transport: mock)
-            .upload(database: sampleDatabase, to: PrinterModel(profileName: "K1 Max")) }
+            .upload(database: sampleDatabase, to: PrinterModel(profileName: "K1 Max")!) }
         t.equal(mock.uploadedPaths, [
             "/usr/data/creality/userdata/box/material_database.json",
             "/usr/data/creality/userdata/box/material_option.json",
@@ -598,13 +612,13 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
     test("the material_option override wins over the family default in both directions") { t in
         let off = MockPrinterTransport()
         _ = try runSync { try await PrinterService(transport: off).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K1"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K1")!,
             options: UploadOptions(writeMaterialOption: false)) }
         t.equal(off.uploadedPaths.count, 1, "override off")
 
         let on = MockPrinterTransport()
         _ = try runSync { try await PrinterService(transport: on).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2 Plus"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K2 Plus")!,
             options: UploadOptions(writeMaterialOption: true)) }
         t.equal(on.uploadedPaths.count, 2, "override on")
         t.equal(on.uploadedPaths.last, "/mnt/UDISK/creality/userdata/box/material_option.json")
@@ -613,7 +627,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
     test("prevent DB updates stamps 9876543210 and never contacts the printer for a version") { t in
         let mock = MockPrinterTransport()
         let result = try runSync { try await PrinterService(transport: mock).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K2")!,
             options: UploadOptions(preventDatabaseUpdates: true, reboot: false)) }
 
         t.equal(result.version, "9876543210")
@@ -631,7 +645,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
                   text: #"{"code":0,"result":{"version":"1758907369","count":0,"list":[]}}"#)
 
         let result = try runSync { try await PrinterService(transport: mock).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K2")!,
             options: UploadOptions(preventDatabaseUpdates: false, reboot: false)) }
 
         t.equal(result.version, "1758907369")
@@ -644,7 +658,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         mock.failDownload = .connectionFailed("10.0.0.5 did not answer")
 
         let error = errorFrom { try await PrinterService(transport: mock).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K2")!,
             options: UploadOptions(preventDatabaseUpdates: false)) }
 
         t.equal(error as? PrinterTransportError, .connectionFailed("10.0.0.5 did not answer"))
@@ -654,7 +668,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
     test("reboot can be declined") { t in
         let mock = MockPrinterTransport()
         let result = try runSync { try await PrinterService(transport: mock).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K2")!,
             options: UploadOptions(reboot: false)) }
         t.equal(mock.commands, [])
         t.expect(!result.didReboot)
@@ -665,7 +679,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         mock.failRun = .remoteCommandFailed(exitStatus: 255,
                                             message: "Connection to 10.0.0.5 closed by remote host.")
         let result = try runSync { try await PrinterService(transport: mock).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2")) }
+            database: sampleDatabase, to: PrinterModel(profileName: "K2")!) }
         t.expect(result.didReboot, "a torn-down connection after reboot is expected, not an error")
     },
 
@@ -673,7 +687,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         let mock = MockPrinterTransport()
         mock.failRun = .authenticationFailed
         let error = errorFrom { try await PrinterService(transport: mock)
-            .upload(database: sampleDatabase, to: PrinterModel(profileName: "K2")) }
+            .upload(database: sampleDatabase, to: PrinterModel(profileName: "K2")!) }
         t.equal(error as? PrinterTransportError, .authenticationFailed)
     },
 
@@ -681,7 +695,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         let mock = MockPrinterTransport()
         mock.failUpload = .uploadIncomplete(path: "/usr/data/creality/userdata/box/material_database.json")
         let error = errorFrom { try await PrinterService(transport: mock)
-            .upload(database: sampleDatabase, to: PrinterModel(profileName: "K1")) }
+            .upload(database: sampleDatabase, to: PrinterModel(profileName: "K1")!) }
 
         t.equal(error as? PrinterTransportError,
                 .uploadIncomplete(path: "/usr/data/creality/userdata/box/material_database.json"))
@@ -691,7 +705,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
     test("malformed input is rejected before anything is sent") { t in
         let mock = MockPrinterTransport()
         let error = errorFrom { try await PrinterService(transport: mock)
-            .upload(database: Data("not json".utf8), to: PrinterModel(profileName: "K2")) }
+            .upload(database: Data("not json".utf8), to: PrinterModel(profileName: "K2")!) }
         t.equal(error as? PrinterServiceError, .databaseNotJSON)
         t.expect(mock.calls.isEmpty, "nothing should reach the printer")
     },
@@ -704,7 +718,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
 
         _ = try runSync {
             try await PrinterService(transport: mock).upload(
-                database: sampleDatabase, to: PrinterModel(profileName: "K1"),
+                database: sampleDatabase, to: PrinterModel(profileName: "K1")!,
                 progress: { progress in
                     lock.lock()
                     var current = (try? collected.result?.get()) ?? []
@@ -732,7 +746,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         let task = Task {
             do {
                 _ = try await PrinterService(transport: mock)
-                    .upload(database: sampleDatabase, to: PrinterModel(profileName: "K1"))
+                    .upload(database: sampleDatabase, to: PrinterModel(profileName: "K1")!)
                 box.result = .success(nil)
             } catch {
                 box.result = .success(error)
@@ -754,7 +768,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
         // Windows uploads the cloud JSON verbatim without touching result.version.
         let mock = MockPrinterTransport()
         let result = try runSync { try await PrinterService(transport: mock)
-            .reset(to: PrinterModel(profileName: "K2 Plus"), withCloudDatabase: sampleDatabase) }
+            .reset(to: PrinterModel(profileName: "K2 Plus")!, withCloudDatabase: sampleDatabase) }
         t.expect(result.didReboot)
         t.equal(mock.commands, ["reboot"])
         t.equal(result.version, "1746005657", "the factory version must survive a reset")
@@ -765,7 +779,7 @@ let printerUploadTests = TestSuite(name: "PrinterService upload (SPEC-04 §3.1)"
     test("the version stamp can be chosen explicitly") { t in
         let mock = MockPrinterTransport()
         let result = try runSync { try await PrinterService(transport: mock).upload(
-            database: sampleDatabase, to: PrinterModel(profileName: "K2"),
+            database: sampleDatabase, to: PrinterModel(profileName: "K2")!,
             options: UploadOptions(versionStamp: .keepDocumentVersion, reboot: false)) }
         t.equal(result.version, "1746005657")
         t.expect(!UploadOptions(versionStamp: .keepDocumentVersion).preventsDatabaseUpdates)
@@ -847,7 +861,7 @@ let printerUpdateTests = TestSuite(name: "PrinterService update (SPEC-04 §3.2)"
         let mock = MockPrinterTransport()
         mock.seed("/usr/data/creality/userdata/box/material_database.json", with: sampleDatabase)
         let data = try runSync { try await PrinterService(transport: mock)
-            .downloadDatabaseFromPrinter(PrinterModel(profileName: "K1 Max")) }
+            .downloadDatabaseFromPrinter(PrinterModel(profileName: "K1 Max")!) }
         t.equal(data, sampleDatabase)
         t.equal(mock.calls, [.download(path: "/usr/data/creality/userdata/box/material_database.json")])
     },
@@ -855,7 +869,7 @@ let printerUpdateTests = TestSuite(name: "PrinterService update (SPEC-04 §3.2)"
     test("a missing remote database surfaces remoteFileNotFound") { t in
         let mock = MockPrinterTransport()
         let error = errorFrom { try await PrinterService(transport: mock)
-            .downloadDatabaseFromPrinter(PrinterModel(profileName: "K2")) }
+            .downloadDatabaseFromPrinter(PrinterModel(profileName: "K2")!) }
         t.equal(error as? PrinterTransportError,
                 .remoteFileNotFound(path: "/mnt/UDISK/creality/userdata/box/material_database.json"))
     },
@@ -864,7 +878,7 @@ let printerUpdateTests = TestSuite(name: "PrinterService update (SPEC-04 §3.2)"
         let mock = MockPrinterTransport()
         mock.seed("/mnt/UDISK/creality/userdata/box/material_database.json", with: sampleDatabase)
         let service = PrinterService(transport: mock)
-        let model = PrinterModel(profileName: "K2")
+        let model = PrinterModel(profileName: "K2")!
 
         t.equal(try runSync { try await service.checkForUpdate(on: model, localVersion: "1746005656") },
                 .available(printerVersion: "1746005657", localVersion: "1746005656"))
@@ -879,7 +893,7 @@ let printerUpdateTests = TestSuite(name: "PrinterService update (SPEC-04 §3.2)"
         mock.seed("/mnt/UDISK/creality/userdata/box/material_database.json",
                   text: #"{"result":{"version":"not-a-number"}}"#)
         let error = errorFrom { try await PrinterService(transport: mock)
-            .checkForUpdate(on: PrinterModel(profileName: "K2"), localVersion: "1") }
+            .checkForUpdate(on: PrinterModel(profileName: "K2")!, localVersion: "1") }
         t.equal(error as? PrinterServiceError, .unparsableVersion("not-a-number"))
     },
 
@@ -966,13 +980,17 @@ let crealityCloudTests = TestSuite(name: "CrealityCloud (SPEC-04 §5)", cases: [
         t.equal(error as? CrealityCloudError, .httpStatus(503))
     },
 
+    // CHANGED EXPECTATION. The stub host used to be `cdn.example`. The zipUrl is now required to
+    // be https on an allow-listed Creality host before it is fetched at all — see the
+    // zipUrl-validation cases in IntegrityFixTests — so the fixture uses a host that passes.
     test("the zipUrl GET follows the server-supplied URL") { t in
         let http = MockHTTPClient()
         http.stub(CrealityCloudRequest.printerListURL, json: """
         {"code":0,"result":{"printerList":[
-          {"name":"K2 Plus","nozzleDiameter":["0.4"],"zipUrl":"https://cdn.example/k2.zip"}]}}
+          {"name":"K2 Plus","nozzleDiameter":["0.4"],"zipUrl":"https://cdn.crealitycloud.com/k2.zip"}]}}
         """)
-        http.stub(URL(string: "https://cdn.example/k2.zip")!, with: .init(body: Data([0x50, 0x4B, 0x03, 0x04])))
+        http.stub(URL(string: "https://cdn.crealitycloud.com/k2.zip")!,
+                  with: .init(body: Data([0x50, 0x4B, 0x03, 0x04])))
 
         let zip = try runSync { try await CrealityCloud(http: http)
             .profileZip(forPrinterNamed: "k2 plus", nozzle: "0.4") }

@@ -30,7 +30,13 @@ public enum CrealityCrypto {
         case badBlockSize(Int)
         case badKeySize(Int)
         case ccFailure(Int32)
+        /// A UID of a length the derivation is not defined over. See `uidLength`.
+        case badUIDLength(Int)
     }
+
+    /// The UID length the derivation is defined over. Not a convenience constant: both reference
+    /// implementations tile exactly four bytes into the 16-byte plaintext.
+    public static let uidLength = 4
 
     // MARK: - Primitives
 
@@ -71,10 +77,15 @@ public enum CrealityCrypto {
 
     /// Derives the sector-1 MIFARE key for a tag from its UID.
     ///
-    /// The UID is tiled across a 16-byte block — for a 4-byte UID that is four repetitions,
-    /// matching `createKey()` in the Arduino firmware and `CreateKey` in the Windows app.
+    /// The UID is tiled across a 16-byte block — four repetitions of the 4-byte UID, matching
+    /// `createKey()` in the Arduino firmware and `CreateKey` in the Windows app.
+    ///
+    /// The length check lives here rather than only in `TagService` because a wrong-length UID
+    /// does not fail: it tiles happily and returns a perfectly plausible six-byte key that no tag
+    /// will ever accept, which then presents as an authentication mystery. `TagMemoryView` and
+    /// `K2Diag` call this directly and would otherwise have had no guard at all.
     public static func deriveSectorKey(uid: [UInt8]) throws -> MifareKey {
-        guard !uid.isEmpty else { throw CryptoError.badBlockSize(0) }
+        guard uid.count == uidLength else { throw CryptoError.badUIDLength(uid.count) }
         var plain = [UInt8](repeating: 0, count: 16)
         for i in 0..<16 { plain[i] = uid[i % uid.count] }
         let cipher = try encryptBlock(plain, key: derivationKey)

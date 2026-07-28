@@ -103,6 +103,9 @@ public enum CrealityCloudError: Error, Equatable, CustomStringConvertible {
     /// The printer model exists but has no profile bundle for the requested nozzle.
     case noProfileForNozzle(printer: String, nozzle: String)
     case printerNotFound(String)
+    /// The server supplied a `zipUrl` that is not an https URL on an allow-listed host.
+    /// See ``CrealityCloudRequest/validatedZipURL(_:)``.
+    case untrustedProfileURL(String)
 
     public var description: String {
         switch self {
@@ -113,6 +116,9 @@ public enum CrealityCloudError: Error, Equatable, CustomStringConvertible {
         case .noProfileForNozzle(let printer, let nozzle):
             return "Creality Cloud has no \(nozzle) mm profile for \(printer)."
         case .printerNotFound(let name):    return "Creality Cloud does not list a printer called \(name)."
+        case .untrustedProfileURL(let url):
+            return "Creality Cloud pointed the profile download at \(url), which is not an "
+                 + "https address on a recognised Creality host. The download was refused."
         }
     }
 }
@@ -184,6 +190,47 @@ public enum CrealityCloudRequest {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         return request
+    }
+
+    // MARK: zipUrl validation
+
+    /// Hosts a profile bundle may be fetched from.
+    ///
+    /// A record matches when its host equals one of these or ends with `"." + entry`, so CDN
+    /// subdomains resolve without the list becoming a wildcard.
+    ///
+    /// SPEC-04 §5.2 step 1 notes the zip URL is "server-supplied, host not hardcoded anywhere",
+    /// and the API it comes from is unauthenticated and undocumented. Both existing clients
+    /// hand that string straight to a downloader. Add the domains a future CDN move needs; do
+    /// not replace this with "anything https".
+    public static let allowedZipHosts: Set<String> = [
+        "crealitycloud.com",
+        "crealitycloud.cn",
+        "creality.com",
+        "creality3d.com",
+        "crealitygroup.com",
+        // Creality's cloud is fronted by Alibaba object storage / CDN.
+        "aliyuncs.com",
+        "alicdn.com",
+    ]
+
+    /// Validates a server-supplied `zipUrl` before it is fetched.
+    ///
+    /// Two checks, both of which the existing clients skip:
+    ///
+    /// * **scheme must be https.** `URL(string:)` happily produces `file:///etc/passwd`, and
+    ///   `URLSession` honours `file://` — so a hostile or MITM'd `printerList` response could
+    ///   make the app read a local file and treat it as a profile bundle. `http://` is refused
+    ///   for the same reason it is refused everywhere else: the response is unauthenticated
+    ///   already, and plaintext would let any on-path device choose the bytes.
+    /// * **host must be allow-listed** (``allowedZipHosts``), so a valid-looking https URL
+    ///   cannot redirect the fetch to an attacker's server.
+    public static func validatedZipURL(_ urlString: String) -> URL? {
+        guard let url = URL(string: urlString),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), !host.isEmpty
+        else { return nil }
+        return allowedZipHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) ? url : nil
     }
 }
 
@@ -294,8 +341,13 @@ public struct CrealityCloud: CrealityCloudAPI {
             // can say something useful — the Windows app swallows both (SPEC-04 §8.3).
             throw CrealityCloudError.printerNotFound(name)
         }
-        guard let urlString = match.zipUrl, !urlString.isEmpty, let url = URL(string: urlString) else {
+        guard let urlString = match.zipUrl, !urlString.isEmpty else {
             throw CrealityCloudError.noProfileForNozzle(printer: name, nozzle: nozzle)
+        }
+        // The URL is attacker-controlled in the threat model: the API is unauthenticated and
+        // undocumented, and `URLSession` would happily service a `file://` one.
+        guard let url = CrealityCloudRequest.validatedZipURL(urlString) else {
+            throw CrealityCloudError.untrustedProfileURL(urlString)
         }
         let (data, response) = try await http.data(for: CrealityCloudRequest.zipRequest(url: url))
         guard (200..<300).contains(response.statusCode) else {

@@ -92,8 +92,13 @@ struct SpoolDraft: Equatable {
     ///
     /// Used to tell "the user has changed the form" from "the form is still what we put in it",
     /// which decides whether a fresh read may adopt the form (see ``TagViewModel/draftIsEdited``).
+    /// `materialLabel` is compared even though it is display-only, because it is *shown* — on the
+    /// confirmation sheet and on the success panel — and a form whose label no longer matches its
+    /// id is a form that has changed, whoever changed it. Leaving it out meant a cascade that
+    /// swapped the label under a fresh read counted as "untouched" and was silently overwritten.
     func hasSameValues(as other: SpoolDraft) -> Bool {
         materialID == other.materialID
+            && materialLabel == other.materialLabel
             && weight == other.weight
             && serialNumber == other.serialNumber
             && printerType == other.printerType
@@ -326,6 +331,16 @@ final class TagViewModel: ObservableObject {
             }
         }
 
+        /// What a postponed arrival is waiting for, as a clause that follows "waiting until".
+        var waitingReason: String {
+            switch self {
+            case .idle: return "the reader is free"
+            case .reading: return "the read in progress finishes"
+            case .preparingWrite: return "the tag check in progress finishes"
+            case .writing: return "the write in progress finishes"
+            }
+        }
+
         /// True while whatever record is on screen is known not to describe the tag any more.
         ///
         /// A write ends in a read-back inside the same card session, so from the first write APDU
@@ -348,12 +363,36 @@ final class TagViewModel: ObservableObject {
         case blocked(String)
         /// A read or write is in flight.
         case busy(String)
+        /// The tag on the reader arrived while something else held the model, so its write is
+        /// waiting rather than happening. The associated value says what it is waiting for.
+        ///
+        /// This case exists because the indicator used to render this situation as ``armed`` —
+        /// "Ready — writing the tag on the reader" — while nothing was writing it and nothing ever
+        /// would. An arming that has been *seen* and *postponed* is a third thing, and it is now
+        /// said out loud.
+        case deferred(String)
+        /// A tag is on the reader that this app cannot write at all. Distinct from ``armed``,
+        /// which used to swallow it and claim a write was about to happen.
+        case unsupportedTag
         /// No tag on the reader, and the next one to arrive will be written.
         case armed
         /// A tag is on the reader that this arming has already dealt with — it was written, it was
         /// already sitting there when Write mode was entered, or its write failed. It will not be
         /// written again until it is lifted and presented anew.
         case handled
+    }
+
+    /// A card arrival that has been noticed but not yet acted on, because the model was busy or
+    /// the confirmation sheet was up.
+    ///
+    /// The bug this replaces: `autoWriteIfNeeded` returned on `!activity.isRunning` without
+    /// recording anything, and the only things that ever re-ran it were card-*change* signals —
+    /// which do not fire when a read finishes. The tag simply sat there. Recording the arrival is
+    /// half the fix; re-driving it when ``activity`` falls back to `.idle` is the other half.
+    struct DeferredArrival: Equatable {
+        let uid: [UInt8]
+        /// What the arrival is waiting for, in words, for the indicator.
+        let reason: String
     }
 
     /// Which half of the screen is showing.
@@ -371,10 +410,28 @@ final class TagViewModel: ObservableObject {
             // presentation gesture, and auto-writing it would be a write the user never asked
             // for. Consume that UID here so auto-write can only ever fire on a genuine arrival.
             if mode == .write { consumeAutoWriteArming() }
+            // Switching *into* Read with a tag already sitting there must read it — otherwise the
+            // screen shows a tag it is refusing to look at. This used to be an `onChange` in
+            // `TagView`; it lives here now, for the same reason the card subscription does.
+            scheduleCardResponse()
         }
     }
 
-    @Published private(set) var activity: Activity = .idle
+    /// What the model is doing to the card right now.
+    ///
+    /// Returning to `.idle` is a *signal*, not merely a state: it is the moment a deferred arrival
+    /// becomes actionable. Nothing else re-evaluates it — `monitor.state.card` has not changed and
+    /// `insertionCount` has not moved — so the transition is observed here rather than being left
+    /// to a card event that will never come.
+    @Published private(set) var activity: Activity = .idle {
+        didSet {
+            guard oldValue != activity, activity == .idle else { return }
+            retryDeferredArrival()
+        }
+    }
+
+    /// The arrival that is waiting for the model to become free. See ``DeferredArrival``.
+    @Published private(set) var deferredArrival: DeferredArrival?
 
     /// The last tag this app successfully read, **kept after that tag leaves the reader**.
     ///
@@ -398,7 +455,16 @@ final class TagViewModel: ObservableObject {
     @Published private(set) var readback: PostWriteReadback?
 
     /// The pending confirmation. Non-nil presents the write sheet.
-    @Published var pendingPlan: WritePlan?
+    ///
+    /// While it is non-nil auto-write stands down, so dismissing it — confirmed or cancelled — is
+    /// one of the two moments a postponed arrival becomes actionable again. (The other is
+    /// ``activity`` falling back to `.idle`.)
+    @Published var pendingPlan: WritePlan? {
+        didSet {
+            guard oldValue != nil, pendingPlan == nil else { return }
+            retryDeferredArrival()
+        }
+    }
 
     @Published var draft = SpoolDraft()
 
@@ -529,12 +595,19 @@ final class TagViewModel: ObservableObject {
         guard autoWriteEnabled else { return .off }
         if activity.isRunning { return .busy(activity.label) }
         if let issue = draft.validationIssues.first { return .blocked(issue) }
-        guard let card = monitor.state.card, card.isUsable else { return .armed }
+        // No tag at all: the next arrival gets written. A tag that is *present but unwritable* is
+        // a different answer, and saying `.armed` for it claimed a write was imminent for a tag
+        // this app can never write.
+        guard let card = monitor.state.card else { return .armed }
+        guard card.isUsable else { return .unsupportedTag }
+        if let deferred = deferredArrival, deferred.uid == card.uid { return .deferred(deferred.reason) }
+        if pendingPlan != nil { return .deferred("the confirmation sheet is open") }
         return autoWriteHandledUID == card.uid ? .handled : .armed
     }
 
     private unowned let monitor: ReaderMonitor
     private let toasts: ToastCenter
+    private let settings: AppSettings
     private let defaults: UserDefaults
 
     /// Preference keys owned by this screen. Prefixed like ``AppSettings/Keys`` so they never
@@ -544,14 +617,95 @@ final class TagViewModel: ObservableObject {
         static let autoWrite = "K2AutoWriteOnPresentation"
     }
 
-    init(monitor: ReaderMonitor, toasts: ToastCenter, defaults: UserDefaults = .standard) {
+    init(monitor: ReaderMonitor,
+         toasts: ToastCenter,
+         settings: AppSettings,
+         defaults: UserDefaults = .standard) {
         self.monitor = monitor
         self.toasts = toasts
+        self.settings = settings
         self.defaults = defaults
         self.recentColors = Self.sanitisedColors(defaults.stringArray(forKey: StorageKeys.recentColors) ?? [])
         // Absent means never chosen, which is on — `bool(forKey:)` alone would silently default it
         // off for every existing install.
         self.autoWriteEnabled = defaults.object(forKey: StorageKeys.autoWrite) as? Bool ?? true
+        observeReader()
+    }
+
+    // MARK: Reader subscription
+
+    /// Card arrivals, removals and swaps, for the lifetime of the **app**.
+    ///
+    /// This used to be two `onChange` modifiers in `TagView`, and `RootView.detail` is a
+    /// `@ViewBuilder switch`: selecting Reader, Materials or Printers destroys `TagView` outright.
+    /// Every card event during that time was therefore invisible to this model — arrivals,
+    /// removals and swaps alike — which left `autoWriteHandledUID` pointing at a tag that had long
+    /// since been lifted (so the next tag read as `.armed` and nothing wrote it) and left
+    /// `writeOutcome`/`readFailure` on screen next to a *different* tag's UID.
+    ///
+    /// The subscription belongs to the model because the bookkeeping belongs to the model. A view
+    /// that may or may not exist cannot be the thing that keeps it honest.
+    private func observeReader() {
+        monitor.$state
+            .map(\.card)
+            .removeDuplicates()
+            // `ReaderMonitor` is `@MainActor` and only ever assigns `state` from the main actor,
+            // so this delivery is already main-isolated; asserting that is what lets the handler
+            // run *synchronously* with the event. Hopping through a `Task` instead would reorder
+            // an arrival against the removal that preceded it.
+            .sink { [weak self] card in
+                MainActor.assumeIsolated { self?.cardEvent(card) }
+            }
+            .store(in: &readerSubscriptions)
+    }
+
+    private var readerSubscriptions = Set<AnyCancellable>()
+
+    /// The single funnel every card event goes through.
+    private func cardEvent(_ card: CardIdentity?) {
+        cardChanged(to: card)
+        scheduleCardResponse(card)
+    }
+
+    /// Runs the automatic read/write for `card`, serialised behind whatever response is already
+    /// running so two arrivals can never interleave.
+    ///
+    /// Passing `nil` for `card` means "whatever is on the reader now", which is what the mode
+    /// switch and the deferred retry both want.
+    private func scheduleCardResponse(_ card: CardIdentity?? = nil) {
+        let target = card ?? monitor.state.card
+        let previous = cardResponse
+        cardResponseGeneration &+= 1
+        cardResponse = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.respondToCard(target)
+        }
+    }
+
+    private var cardResponse: Task<Void, Never>?
+    /// Bumped by every ``scheduleCardResponse(_:)``, so a test can tell "the queue is empty" from
+    /// "the queue drained and something queued another one".
+    private var cardResponseGeneration = 0
+
+    /// The single place a card is turned into work, so read and write can never race each other.
+    ///
+    /// `internal` rather than `private` so a test can drive one response and await it; nothing in
+    /// the view layer calls it.
+    func respondToCard(_ card: CardIdentity?) async {
+        await autoReadIfNeeded(card: card)
+        await autoWriteIfNeeded(card: card,
+                                allowTrailerWrite: settings.advancedTagOperations)
+    }
+
+    /// Re-drives a postponed arrival now that the model is free again.
+    ///
+    /// Called from ``activity``'s observer. It is deliberately not conditional on *which* tag is
+    /// on the reader: the arming rules inside `autoReadIfNeeded`/`autoWriteIfNeeded` are the only
+    /// thing allowed to decide whether anything actually happens.
+    private func retryDeferredArrival() {
+        guard deferredArrival != nil else { return }
+        scheduleCardResponse()
     }
 
     // MARK: Derived state
@@ -609,8 +763,14 @@ final class TagViewModel: ObservableObject {
 
     /// Step 3 — `MaterialName_SelectedIndexChanged` (`MainForm.cs:949-956`):
     /// `GetMaterialID(vendor, name)` becomes the id written to the tag.
+    ///
+    /// `nil` means "this brand has no materials", and it now clears the **id** as well as the
+    /// label. Clearing only the label left `draft.materialID` pointing at the previous brand's
+    /// material while the form and the sheet named nothing at all — a write of one material under
+    /// another's heading. An empty id fails validation, which is the honest outcome.
     func selectMaterial(_ filament: Filament?) {
         guard let filament else {
+            draft.materialID = ""
             draft.materialLabel = ""
             return
         }
@@ -618,8 +778,16 @@ final class TagViewModel: ObservableObject {
         draft.materialLabel = "\(filament.vendor) · \(filament.name)"
     }
 
+    /// Points the form at a catalogue id. An id the catalogue does not know keeps the id — it may
+    /// well be a valid `base.id` this database simply does not carry — but drops the label, which
+    /// would otherwise still be naming whatever was selected before.
     func selectMaterial(id: String) {
-        selectMaterial(catalog.filament(id: id))
+        guard let filament = catalog.filament(id: id) else {
+            draft.materialLabel = ""
+            manualMaterialEntry = true
+            return
+        }
+        selectMaterial(filament)
     }
 
     /// Keeps the current brand across a family switch when that brand still exists.
@@ -630,8 +798,14 @@ final class TagViewModel: ObservableObject {
 
     /// Points the cascade at whichever filament carries `id`, if the catalogue knows it.
     /// Used after a read, so "load into write form" lands on the right rows.
+    ///
+    /// The early return used to leave `draft.materialLabel` naming the *previous* material while
+    /// `draft.materialID` had already been replaced by the tag's, so the confirmation sheet and
+    /// the success panel both captioned the write with a material unrelated to the id going onto
+    /// the tag. An id the catalogue cannot name has no label; that is what is now said.
     private func syncCascade(toMaterialID id: String) {
         guard let filament = catalog.filament(id: id) else {
+            draft.materialLabel = ""
             manualMaterialEntry = true
             return
         }
@@ -652,6 +826,9 @@ final class TagViewModel: ObservableObject {
     func cardChanged(to identity: CardIdentity?) {
         guard identity?.uid != readUID else { return }
         readUID = identity?.uid
+        // Cleared before `pendingPlan`, whose observer would otherwise schedule a retry for a tag
+        // that is no longer the one on the reader.
+        deferredArrival = nil
         pendingPlan = nil
         // A different tag — or an empty reader — re-arms the automatic read.
         if autoReadUID != identity?.uid { autoReadUID = nil }
@@ -721,6 +898,16 @@ final class TagViewModel: ObservableObject {
         guard let card, card.isUsable else { return }
         guard autoReadUID != card.uid else { return }
         guard lastRead?.uid != card.uid else { return }
+        // Busy is checked **before** the arming is spent, matching `autoWriteIfNeeded`. The other
+        // order — arm, then call `read()`, which opens with the same busy guard — spent the arming
+        // on a read that never happened, and because `autoReadUID` is keyed on the UID that tag
+        // was then never read at all. The arrival is recorded instead and retried when the model
+        // is free.
+        guard !activity.isRunning else {
+            deferredArrival = DeferredArrival(uid: card.uid, reason: activity.waitingReason)
+            return
+        }
+        deferredArrival = nil
         autoReadUID = card.uid
         await read()
     }
@@ -729,6 +916,13 @@ final class TagViewModel: ObservableObject {
         guard !activity.isRunning else { return }
         activity = .reading
         readFailure = nil
+        // A read the user asked for supersedes the last write's result panel, and it does so
+        // whether or not it succeeds: a read that *fails* against the tag leaves "Write Succeeded"
+        // sitting above "This tag could not be read", which is the screen contradicting itself.
+        // The post-write read-back deliberately does not come through here, precisely so it does
+        // not destroy the panel it exists to confirm.
+        writeOutcome = nil
+        readback = nil
         defer { activity = .idle }
 
         do {
@@ -736,10 +930,6 @@ final class TagViewModel: ObservableObject {
                 guard identity.isUsable else { throw TagError.unsupportedCard(identity.type) }
                 return try TagService(session: session).readTag()
             }
-            // A read the user asked for supersedes the last write's result panel; the post-write
-            // read-back deliberately does *not* go through here, precisely so it does not.
-            writeOutcome = nil
-            readback = nil
             await adopt(result)
             switch result.condition {
             case .blank:
@@ -762,12 +952,18 @@ final class TagViewModel: ObservableObject {
     /// recent-colour list and the write-form prefill cannot drift apart depending on which caller
     /// got there. `autoReadUID` is set here too: a record that has just been read must not trigger
     /// the automatic read for the same tag a moment later.
-    private func adopt(_ result: TagReadResult) async {
+    ///
+    /// - Parameter prefillingDraft: whether the read may also flow into the write form. False for
+    ///   the read a *write* takes of the tag it is about to overwrite: that read exists to build
+    ///   the diff, and letting it rewrite the very draft the diff was computed from would produce
+    ///   a sheet whose "after" column no longer matched the form behind it.
+    private func adopt(_ result: TagReadResult, prefillingDraft: Bool = true) async {
         lastRead = result
         readUID = result.uid
         autoReadUID = result.uid
         readFailure = nil
         if let record = result.record { rememberColor(record.rgbHex) }
+        guard prefillingDraft else { return }
         await rememberForWriting(result)
     }
 
@@ -862,6 +1058,12 @@ final class TagViewModel: ObservableObject {
         }
 
         activity = .preparingWrite
+        // The previous write's panel describes a write that is now two operations ago. Whether
+        // this pre-write read succeeds or fails, leaving "Write Succeeded" on screen next to a
+        // fresh diff — or next to a read failure — is the screen asserting something it no longer
+        // knows.
+        writeOutcome = nil
+        readback = nil
         defer { activity = .idle }
 
         do {
@@ -869,8 +1071,10 @@ final class TagViewModel: ObservableObject {
                 guard identity.isUsable else { throw TagError.unsupportedCard(identity.type) }
                 return try TagService(session: session).readTag()
             }
-            lastRead = current
-            readUID = current.uid
+            // Through `adopt`, not around it: setting `lastRead`/`readUID` by hand skipped
+            // `autoReadUID`, so switching to Read mode afterwards found a tag that had "already
+            // been read" by a read that never registered, and showed nothing.
+            await adopt(current, prefillingDraft: false)
             pendingPlan = Self.makePlan(current: current,
                                         record: record,
                                         materialLabel: draft.materialLabel,
@@ -910,7 +1114,13 @@ final class TagViewModel: ObservableObject {
     @Published private(set) var lastWriteBackup: [MifareClassicCard.SectorDump] = []
 
     func commitWrite(_ plan: WritePlan, allowTrailerWrite: Bool) async {
-        guard !activity.isRunning else { return }
+        // Reported, never silent. The sheet's Write button is also disabled while this is true
+        // (see `WriteConfirmationSheet`), but a guard that returns without a word is how a click
+        // on a live-looking button became "the app did nothing and the sheet stayed up".
+        guard !activity.isRunning else {
+            toasts.warning("Not written yet — \(activity.label) Try again when it finishes.")
+            return
+        }
         activity = .writing
         pendingPlan = nil
         defer { activity = .idle }
@@ -1032,7 +1242,19 @@ final class TagViewModel: ObservableObject {
         guard autoWriteEnabled else { return }
         guard let card, card.isUsable else { return }
         guard autoWriteHandledUID != card.uid else { return }
-        guard !activity.isRunning, pendingPlan == nil else { return }
+        // Busy, or a confirmation sheet already up. The arming is deliberately **not** spent —
+        // nothing was written — and the arrival is recorded so that ``activity`` returning to
+        // `.idle`, or the sheet closing, re-drives it. Returning without recording anything is
+        // what left a presented tag sitting unwritten forever while the indicator claimed it was
+        // being written: neither `monitor.state.card` nor `insertionCount` changes when a read
+        // finishes, so nothing ever looked again.
+        guard !activity.isRunning, pendingPlan == nil else {
+            deferredArrival = DeferredArrival(
+                uid: card.uid,
+                reason: activity.isRunning ? activity.waitingReason : "the confirmation sheet is closed")
+            return
+        }
+        deferredArrival = nil
 
         // Spent *before* the first `await`. Nothing that happens from here on — a republished
         // identity, a second `onChange`, two overlapping tasks — can produce a second write for
@@ -1060,6 +1282,10 @@ final class TagViewModel: ObservableObject {
 
         // Read-before-write survives intact: the diff still exists, it is simply not always shown.
         activity = .preparingWrite
+        // As in `prepareWrite`: the previous write's panel is about a different attempt, and it
+        // must not still be claiming success underneath this one's failure.
+        writeOutcome = nil
+        readback = nil
         let current: TagReadResult
         do {
             current = try await monitor.withCard { session, identity in
@@ -1075,9 +1301,9 @@ final class TagViewModel: ObservableObject {
             toasts.error("Could not read the tag before writing — \(error.localizedDescription)")
             return
         }
-        lastRead = current
-        readUID = current.uid
-        autoReadUID = current.uid
+        // Same invariant as `prepareWrite`: `lastRead` is only ever set through `adopt`. The draft
+        // is deliberately left alone — this read is the "before" side of a diff, not a prefill.
+        await adopt(current, prefillingDraft: false)
         let plan = Self.makePlan(current: current,
                                  record: record,
                                  materialLabel: draft.materialLabel,
@@ -1183,6 +1409,42 @@ final class TagViewModel: ObservableObject {
                          currentPrinterType: current.printerType,
                          derivedKey: current.derivedKey)
     }
+
+#if DEBUG
+    // MARK: - Test seams
+    //
+    // Debug-only (`Tools/make-app.sh` builds release), read-only where they can be, and called
+    // from nothing in the app. They exist because the rules worth testing here — *when* an arming
+    // is spent, and what happens to an arrival that could not be served — are invisible from
+    // outside without them, and the alternative is a test that needs a reader and a tag.
+
+    /// The UID the automatic read is armed against, if any.
+    var autoReadArmingForTesting: [UInt8]? { autoReadUID }
+
+    /// The UID auto-write has already dealt with, if any.
+    var autoWriteArmingForTesting: [UInt8]? { autoWriteHandledUID }
+
+    /// Runs `body` with the model reporting `activity`, then restores `.idle` — which fires the
+    /// same deferred-arrival retry a real operation finishing would.
+    func withActivityForTesting<T>(_ activity: Activity,
+                                   _ body: () async throws -> T) async rethrows -> T {
+        let previous = self.activity
+        self.activity = activity
+        defer { self.activity = previous }
+        return try await body()
+    }
+
+    /// Runs the card-response queue to quiescence, including anything a response queues in turn.
+    func settle() async {
+        var seen = -1
+        var passes = 0
+        while seen != cardResponseGeneration, passes < 16 {
+            seen = cardResponseGeneration
+            await cardResponse?.value
+            passes += 1
+        }
+    }
+#endif
 }
 
 // MARK: - Errors raised by the view-model layer itself

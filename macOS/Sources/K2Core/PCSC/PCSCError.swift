@@ -17,24 +17,47 @@ public enum PCSCError: Error, Equatable {
     case authenticationFailed(sector: Int)
     /// The operation is not supported by this reader or by macOS's PC/SC stack.
     case unsupported(String)
+    /// A block index outside the range this card can address.
+    ///
+    /// Every MIFARE APDU carries the block as a single byte, so an out-of-range `Int` used to be
+    /// a `fatalError` in `UInt8(block)` rather than an error a caller could handle.
+    case blockOutOfRange(block: Int, count: Int)
+    /// Another application reset the card while we were using it (`SCARD_W_RESET_CARD`).
+    ///
+    /// Worth its own case: it is recoverable — reconnect and retry — and mid-write it is the one
+    /// failure the user most needs told apart from "the tag is broken".
+    case cardReset
+    /// The PC/SC request timed out (`SCARD_E_TIMEOUT`).
+    case timedOut
+    /// The request was cancelled, e.g. by `PCSCContext.cancelPendingWaits()` during shutdown.
+    case cancelled
 
-    // Status codes we branch on. PC/SC returns these as unsigned 32-bit values;
-    // the shim widens them to Int32, so the bit patterns are negative here.
-    static let noSmartcard = Int32(bitPattern: 0x8010_000C)
-    static let unsupportedFeature = Int32(bitPattern: 0x8010_0011)
-    static let readerUnavailable = Int32(bitPattern: 0x8010_0017)
-    static let removedCard = Int32(bitPattern: 0x8010_0069)
-    static let resetCard = Int32(bitPattern: 0x8010_0068)
-    static let timeout = Int32(bitPattern: 0x8010_000A)
-    static let cancelled = Int32(bitPattern: 0x8010_0002)
+    /// Raw `SCARD_*` status codes we branch on. PC/SC returns these as unsigned 32-bit values;
+    /// the shim widens them to Int32, so the bit patterns are negative here.
+    ///
+    /// Nested so the code constants cannot collide with the case names they map to.
+    enum Code {
+        static let noSmartcard = Int32(bitPattern: 0x8010_000C)
+        static let unsupportedFeature = Int32(bitPattern: 0x8010_0011)
+        static let readerUnavailable = Int32(bitPattern: 0x8010_0017)
+        static let removedCard = Int32(bitPattern: 0x8010_0069)
+        static let resetCard = Int32(bitPattern: 0x8010_0068)
+        static let timeout = Int32(bitPattern: 0x8010_000A)
+        static let cancelled = Int32(bitPattern: 0x8010_0002)
+    }
 
     /// Maps a raw PC/SC status code to an error, or `nil` on success.
     static func from(_ rv: Int32) -> PCSCError? {
         guard rv != 0 else { return nil }
         switch rv {
-        case noSmartcard, removedCard: return .noCard
-        case readerUnavailable: return .noReader
-        case unsupportedFeature: return .unsupported(stringify(rv))
+        case Code.noSmartcard, Code.removedCard: return .noCard
+        case Code.readerUnavailable: return .noReader
+        case Code.unsupportedFeature: return .unsupported(stringify(rv))
+        // These three were declared and never mapped, so a recoverable mid-write card reset
+        // surfaced as an opaque hex code with no hint that retrying would work.
+        case Code.resetCard: return .cardReset
+        case Code.timeout: return .timedOut
+        case Code.cancelled: return .cancelled
         default: return .pcsc(code: rv, message: stringify(rv))
         }
     }
@@ -62,6 +85,14 @@ extension PCSCError: LocalizedError {
             return "Could not authenticate to sector \(sector) with any known key."
         case let .unsupported(what):
             return "Not supported on this system: \(what)"
+        case let .blockOutOfRange(block, count):
+            return "Block \(block) is outside this card's range of 0…\(count - 1)."
+        case .cardReset:
+            return "The tag was reset by another application. Leave it on the reader and try again."
+        case .timedOut:
+            return "The reader did not respond in time."
+        case .cancelled:
+            return "The operation was cancelled."
         }
     }
 

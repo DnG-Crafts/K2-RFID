@@ -186,8 +186,23 @@ public struct SSHInvocation: Equatable, Sendable {
 
     /// A copy/pasteable command line, safe to log *by construction*: the password is not in
     /// argv and not in the environment, so there is nothing here to redact.
+    ///
+    /// Display only — nothing here is ever executed. It is still quoted properly, because
+    /// "copy/pasteable" is a promise: quoting only arguments containing a space emitted
+    /// `/tmp/x;reboot` bare, and a user pasting that into a terminal would have run it. The
+    /// safe set below is deliberately conservative; anything outside it is single-quoted.
     public var commandLine: String {
-        ([executable] + arguments).map { $0.contains(" ") ? SSHShell.quote($0) : $0 }.joined(separator: " ")
+        ([executable] + arguments).map(SSHInvocation.quoteForDisplay).joined(separator: " ")
+    }
+
+    /// Characters that need no quoting in any POSIX shell.
+    private static let displaySafeCharacters = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/=:@-")
+
+    /// Single-quotes `value` unless every character is in ``displaySafeCharacters``.
+    public static func quoteForDisplay(_ value: String) -> String {
+        guard !value.isEmpty else { return "''" }
+        return value.allSatisfy(displaySafeCharacters.contains) ? value : SSHShell.quote(value)
     }
 }
 
@@ -250,9 +265,18 @@ public final class SSHTransport: PrinterTransport, CustomStringConvertible {
 
         // Password only, exactly like both existing clients (SPEC-04 §1.1). Skipping pubkey and
         // the agent means we never touch the user's keys and never offer them to a 3D printer.
+        //
+        // `keyboard-interactive` is deliberately NOT offered. `NumberOfPasswordPrompts=1` bounds
+        // the *password* method only, so with keyboard-interactive in the list ssh could invoke
+        // the askpass helper a second time — and the FIFO holds exactly one line, so helper #2
+        // would block forever in `read`, holding the stderr pipe's write end open and wedging
+        // the whole transport. Dropping the method makes a second prompt unreachable. Every
+        // Creality firmware seen so far accepts plain `password`; if one is ever found that
+        // insists on keyboard-interactive, the fix is a second FIFO line, not this option.
         arguments += ["-o", "BatchMode=no"]
         arguments += ["-o", "NumberOfPasswordPrompts=1"]
-        arguments += ["-o", "PreferredAuthentications=password,keyboard-interactive"]
+        arguments += ["-o", "PreferredAuthentications=password"]
+        arguments += ["-o", "KbdInteractiveAuthentication=no"]
         arguments += ["-o", "PubkeyAuthentication=no"]
         arguments += ["-o", "IdentitiesOnly=yes"]
 
@@ -488,12 +512,7 @@ public final class SSHTransport: PrinterTransport, CustomStringConvertible {
     /// Only ever called after the user explicitly chooses "Trust New Identity" in response to
     /// `PrinterTransportError.hostKeyChanged` (SPEC-04 §11.6). Never automatic.
     public func forgetHostKey() async throws {
-        try SSHTransport.validate(host: configuration.host)
-        let invocation = SSHInvocation(
-            executable: configuration.sshKeygenExecutablePath,
-            arguments: ["-R", configuration.host, "-f", configuration.knownHostsPath],
-            environment: ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory()])
-        let result = try await ProcessRunner.run(invocation: invocation, stdin: nil, timeout: 10)
+        let result = try await runKeygen(["-R", configuration.host, "-f", configuration.knownHostsPath])
         guard result.exitStatus == 0 else {
             throw PrinterTransportError.transportUnavailable(
                 "could not update the printer trust store: \(SSHTransport.firstLine(of: result.stderrText))")
@@ -501,16 +520,35 @@ public final class SSHTransport: PrinterTransport, CustomStringConvertible {
     }
 
     /// The SHA256 fingerprints currently pinned for this host, for a "Printer identity" row.
+    ///
+    /// Same preconditions as ``forgetHostKey()``: the host is validated (a host beginning with
+    /// `-` would otherwise be read by `ssh-keygen` as an option) and the trust store is created
+    /// if absent. An empty store simply yields no fingerprints.
     public func pinnedHostKeyFingerprints() async throws -> [String] {
-        let invocation = SSHInvocation(
-            executable: configuration.sshKeygenExecutablePath,
-            arguments: ["-l", "-F", configuration.host, "-f", configuration.knownHostsPath],
-            environment: ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory()])
-        let result = try await ProcessRunner.run(invocation: invocation, stdin: nil, timeout: 10)
+        let result = try await runKeygen(["-l", "-F", configuration.host, "-f", configuration.knownHostsPath])
+        // `-F` exits 1 when the host is simply not pinned; that is "no fingerprints", not an
+        // error, so the status is deliberately not checked here.
         return String(decoding: result.stdout, as: UTF8.self)
             .split(separator: "\n")
             .map(String.init)
             .filter { $0.contains("SHA256:") }
+    }
+
+    /// Shared preamble for both `ssh-keygen` paths.
+    ///
+    /// Both used to skip ``prepareKnownHostsFile(at:)``, so on a fresh install — before any
+    /// connection had created the store — `ssh-keygen` exited 255 with `Cannot stat …` and the
+    /// user was shown a spurious `transportUnavailable`. And only `forgetHostKey` validated the
+    /// host, so `pinnedHostKeyFingerprints` would happily pass `-oProxyCommand=…` through as an
+    /// option. Both preconditions now live in one place.
+    private func runKeygen(_ arguments: [String]) async throws -> ProcessRunner.Result {
+        try SSHTransport.validate(host: configuration.host)
+        try SSHTransport.prepareKnownHostsFile(at: configuration.knownHostsPath)
+        let invocation = SSHInvocation(
+            executable: configuration.sshKeygenExecutablePath,
+            arguments: arguments,
+            environment: ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory()])
+        return try await ProcessRunner.run(invocation: invocation, stdin: nil, timeout: 10)
     }
 }
 
@@ -562,11 +600,21 @@ public final class AskpassChannel {
     private var fifoDescriptor: Int32 = -1
     private var disposed = false
 
+    /// How long the helper will wait for a line before giving up, in seconds.
+    ///
+    /// The FIFO holds exactly one line. An unbounded `read` in a *second* helper invocation
+    /// would block forever, and because the helper is a grandchild of this process it keeps the
+    /// ssh stderr pipe's write end open — which used to hang the drain, the deadline, and the
+    /// enclosing continuation. macOS `/bin/sh` is bash, so `read -t` is available.
+    public static let readTimeoutSeconds = 10
+
     private static let script = """
     #!/bin/sh
     # k2-rfid askpass helper. Reads one line from the FIFO named by the environment variable
     # below and prints it. Contains no secret; the secret never touches the filesystem.
-    IFS= read -r __k2_secret < "$\(AskpassLocation.fifoEnvironmentKey)" || exit 1
+    # The read is time-bounded: the FIFO carries a single line, so a second invocation (which
+    # only an unexpected auth retry could cause) must fail rather than block forever.
+    IFS= read -r -t \(AskpassChannel.readTimeoutSeconds) __k2_secret < "$\(AskpassLocation.fifoEnvironmentKey)" || exit 1
     printf '%s\\n' "$__k2_secret"
 
     """
@@ -652,7 +700,10 @@ public enum ProcessRunner {
         public var stderrText: String { String(decoding: stderr, as: UTF8.self) }
     }
 
-    public static func run(invocation: SSHInvocation, stdin: Data?, timeout: TimeInterval) async throws -> Result {
+    /// - Parameter drainGrace: how long to keep reading the child's pipes after it has exited.
+    ///   Only a test has any reason to shorten it; see ``drainGracePeriod``.
+    public static func run(invocation: SSHInvocation, stdin: Data?, timeout: TimeInterval,
+                           drainGrace: TimeInterval = ProcessRunner.drainGracePeriod) async throws -> Result {
         let box = RunBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Result, Error>) in
@@ -660,7 +711,8 @@ public enum ProcessRunner {
                     do {
                         let result = try box.runBlocking(invocation: invocation,
                                                          stdin: stdin,
-                                                         timeout: timeout)
+                                                         timeout: timeout,
+                                                         drainGrace: drainGrace)
                         continuation.resume(returning: result)
                     } catch {
                         continuation.resume(throwing: error)
@@ -671,6 +723,20 @@ public enum ProcessRunner {
             box.cancel()
         }
     }
+
+    /// How long to wait for the output pipes to reach EOF after the child has exited.
+    ///
+    /// Normally this is instantaneous: ssh exits, the pipes close, `readDataToEndOfFile()`
+    /// returns. It is not instantaneous when a *grandchild* still holds a write end — the
+    /// askpass helper is a child of ssh, so killing ssh does not close its copy of stderr. The
+    /// helper's own bounded `read` means that resolves on its own, but an unbounded
+    /// `group.wait()` here would still park the calling thread on it, never resume the
+    /// continuation, and never run `defer { askpass.dispose() }` — an unrecoverable UI hang.
+    /// So the drain is bounded and, past the bound, abandoned.
+    public static let drainGracePeriod: TimeInterval = 5
+
+    /// How long a terminated child gets to honour SIGTERM before it is sent SIGKILL.
+    public static let killGracePeriod: TimeInterval = 2
 
     /// Owns the child so `onCancel` — which runs on some other thread, possibly before the
     /// process has even launched — has something safe to talk to.
@@ -685,7 +751,7 @@ public enum ProcessRunner {
             cancelled = true
             let running = process
             lock.unlock()
-            running?.terminate()
+            RunBox.stop(running)
         }
 
         private func markTimedOut() {
@@ -693,10 +759,31 @@ public enum ProcessRunner {
             timedOut = true
             let running = process
             lock.unlock()
-            running?.terminate()
+            RunBox.stop(running)
         }
 
-        func runBlocking(invocation: SSHInvocation, stdin: Data?, timeout: TimeInterval) throws -> Result {
+        /// SIGTERM, then SIGKILL if the child is still there.
+        ///
+        /// `Process.terminate()` alone is a request. ssh normally honours it, but a child
+        /// wedged in a syscall may not, and the one thing this path must guarantee is that the
+        /// deadline actually ends the operation.
+        ///
+        /// Note what this deliberately does *not* do: `kill(-pid, …)`. Foundation gives no way
+        /// to put the child in its own process group, so the child shares ours — a group kill
+        /// would signal this application. The askpass grandchild is instead bounded by its own
+        /// `read -t`, and the drain below by `drainGracePeriod`.
+        private static func stop(_ running: Process?) {
+            guard let running, running.isRunning else { return }
+            let pid = running.processIdentifier
+            running.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killGracePeriod) {
+                guard running.isRunning else { return }
+                kill(pid, SIGKILL)
+            }
+        }
+
+        func runBlocking(invocation: SSHInvocation, stdin: Data?, timeout: TimeInterval,
+                         drainGrace: TimeInterval) throws -> Result {
             lock.lock()
             if cancelled { lock.unlock(); throw PrinterTransportError.cancelled }
             lock.unlock()
@@ -723,7 +810,7 @@ public enum ProcessRunner {
             lock.lock()
             let alreadyCancelled = cancelled
             lock.unlock()
-            if alreadyCancelled { process.terminate() }
+            if alreadyCancelled { RunBox.stop(process) }
 
             // Drain both pipes concurrently. Reading them serially deadlocks as soon as the
             // child fills the other one's 64 KiB buffer.
@@ -757,7 +844,10 @@ public enum ProcessRunner {
             defer { timer.cancel() }
 
             process.waitUntilExit()
-            group.wait()
+            // Bounded: see `drainGracePeriod`. On expiry the reader threads are abandoned —
+            // they hold nothing but their own pipe handles and finish when the last write end
+            // closes — and whatever `DataBox` has so far is what we report.
+            _ = group.wait(timeout: .now() + .milliseconds(Int(drainGrace * 1000)))
 
             lock.lock()
             let didCancel = cancelled
