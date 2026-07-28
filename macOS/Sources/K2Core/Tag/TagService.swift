@@ -14,6 +14,12 @@ public enum TagError: Error, Equatable, CustomStringConvertible {
     /// read failed rather than that the card really holds `00 00 00 00`. Writing it back would
     /// author access bits from scratch and could permanently lock the sector.
     case unsafeTrailer(block: Int)
+    /// The pre-write backup could not capture the sector about to be overwritten, so there would
+    /// be no record of what was replaced.
+    case backupIncomplete(sector: Int)
+    /// Programming this tag requires rewriting its sector keys, which is irreversible, and the
+    /// caller did not authorise it. Thrown BEFORE anything is written.
+    case trailerWriteNotAuthorised(block: Int)
     /// The tag was written, but reading it back did not return what was written. The write did
     /// not take, whatever the reader reported.
     case verificationFailed(block: Int, detail: String)
@@ -28,6 +34,10 @@ public enum TagError: Error, Equatable, CustomStringConvertible {
             return "expected a 4-byte UID, got \(length) bytes; this tag family uses 4-byte UIDs only"
         case let .unsafeTrailer(block):
             return "refusing to write block \(block): its access bytes read back as zeros, which would risk locking the sector permanently"
+        case let .backupIncomplete(sector):
+            return "could not read sector \(sector) before writing, so no backup of the current contents exists. Nothing was written"
+        case let .trailerWriteNotAuthorised(block):
+            return "this tag is blank, so programming it means rewriting the sector keys at block \(block) — an irreversible change that has not been authorised. Nothing was written"
         case let .verificationFailed(block, detail):
             return "write verification failed at block \(block): \(detail). The tag may be partly written — re-read it before relying on it"
         case let .invalidPrinterType(value):
@@ -224,7 +234,18 @@ public final class TagService {
     ///
     /// Block 0 is never written; `MifareClassicCard.writeBlock` refuses it structurally.
     @discardableResult
-    public func writeTag(record: SpoolRecord, printerType: String = "") throws -> TagWriteResult {
+    /// - Parameters:
+    ///   - allowTrailerWrite: authorises rewriting the sector-1 keys, which is irreversible and is
+    ///     required only the first time a blank tag is programmed. Defaults to `false` so the
+    ///     destructive path is opt-in at the point it actually happens, not merely in the UI.
+    ///   - onBackup: called with the pre-write dump as soon as it is taken, before any write APDU.
+    ///     The dump is otherwise reachable only through a successful return, which is exactly when
+    ///     it is *not* needed — a caller that wants to offer recovery after a failure must receive
+    ///     it here.
+    public func writeTag(record: SpoolRecord,
+                         printerType: String = "",
+                         allowTrailerWrite: Bool = false,
+                         onBackup: (([MifareClassicCard.SectorDump]) -> Void)? = nil) throws -> TagWriteResult {
         try requireSupportedCard()
         let uid = try readUID()
         let derivedKey = try CrealityCrypto.deriveSectorKey(uid: uid)
@@ -233,11 +254,38 @@ public final class TagService {
         // SAFETY: full dump before anything is written. Both known keys are offered so a
         // half-programmed tag still backs up completely.
         let backup = try card.dumpAll(keys: [derivedKey, .default])
+        // Deliver it now. Reaching the caller only via a successful return means it is absent in
+        // exactly the cases it exists for.
+        onBackup?(backup)
+
+        // A backup that did not capture the record sector cannot document what is about to be
+        // overwritten, so treat it as a failed prerequisite rather than writing blind.
+        if let recordBackup = backup.first(where: { $0.sector == Self.recordSector }),
+           recordBackup.authFailed {
+            throw TagError.backupIncomplete(sector: Self.recordSector)
+        }
 
         let auth = try card.authenticateAny(sector: Self.recordSector,
                                             keys: [derivedKey, .default],
                                             keyTypes: keyTypeOrder)
         let wasProgrammed = auth.key == derivedKey
+
+        // Everything that can REFUSE the write is resolved before the first write APDU, so an
+        // abort leaves the tag exactly as it was. Previously the trailer was read and validated
+        // only after blocks 4-6 had already been overwritten, so a refusal left new ciphertext on
+        // the tag under the old key while telling the user nothing had happened.
+        var pendingTrailer: (block: Int, bytes: [UInt8])?
+        if !wasProgrammed {
+            let trailerBlock = MifareClassicCard.trailerBlock(ofSector: Self.recordSector)
+            // Gate the irreversible operation on the RUNTIME decision, not the caller's snapshot.
+            // A UI that decided "no trailer needed" in an earlier session can be wrong here: a
+            // derived-key auth that flakes and falls back to the factory key flips `wasProgrammed`
+            // and would otherwise rewrite the sector keys with no authorisation at all.
+            guard allowTrailerWrite else {
+                throw TagError.trailerWriteNotAuthorised(block: trailerBlock)
+            }
+            pendingTrailer = (trailerBlock, try updatedTrailer(block: trailerBlock, key: derivedKey))
+        }
 
         var written: [Int: [UInt8]] = [:]
         let cipherBlocks = try CrealityCrypto.encryptPayload(record.paddedPayload)
@@ -247,11 +295,9 @@ public final class TagService {
         }
 
         var wroteTrailer = false
-        if !wasProgrammed {
-            let trailerBlock = MifareClassicCard.trailerBlock(ofSector: Self.recordSector)
-            let trailer = try updatedTrailer(block: trailerBlock, key: derivedKey)
-            try card.writeBlock(trailerBlock, data: trailer, allowTrailer: true)
-            written[trailerBlock] = trailer
+        if let pendingTrailer {
+            try card.writeBlock(pendingTrailer.block, data: pendingTrailer.bytes, allowTrailer: true)
+            written[pendingTrailer.block] = pendingTrailer.bytes
             wroteTrailer = true
         }
 
@@ -276,6 +322,9 @@ public final class TagService {
         // land. Reading the record back and comparing is the only honest confirmation, and
         // reporting a silent failure as success is the worst outcome available here.
         try verifyRecord(expected: cipherBlocks, derivedKey: derivedKey, wroteTrailer: wroteTrailer)
+        if wroteSector2 {
+            try verifySector2(expected: sector2Payload, derivedKey: derivedKey)
+        }
 
         return TagWriteResult(uid: uid,
                               derivedKey: derivedKey,
@@ -284,6 +333,33 @@ public final class TagService {
                               wroteTrailer: wroteTrailer,
                               wroteSector2: wroteSector2,
                               writtenBlocks: written)
+    }
+
+    /// Re-reads blocks 8–10 and confirms the plaintext printer-type string landed.
+    ///
+    /// Sector 2 was previously trusted purely because three writes returned 90 00 — the same
+    /// reasoning rejected for sector 1.
+    private func verifySector2(expected: [UInt8], derivedKey: MifareKey) throws {
+        guard (try? card.authenticateAny(sector: Self.printerSector,
+                                         keys: [.default, derivedKey],
+                                         keyTypes: keyTypeOrder)) != nil else {
+            throw TagError.verificationFailed(block: Self.printerBlocks.first ?? 8,
+                                              detail: "sector 2 would not re-open after writing")
+        }
+        for (index, block) in Self.printerBlocks.enumerated() {
+            let want = Array(expected[(index * 16)..<((index + 1) * 16)])
+            let got: [UInt8]
+            do { got = try card.readBlock(block) }
+            catch {
+                throw TagError.verificationFailed(block: block,
+                                                  detail: "could not read it back (\(error.localizedDescription))")
+            }
+            guard got == want else {
+                throw TagError.verificationFailed(
+                    block: block,
+                    detail: "expected \(want.hexString) but the tag holds \(got.hexString)")
+            }
+        }
     }
 
     /// Re-reads blocks 4–6 and confirms they hold exactly what was just written.
@@ -324,20 +400,47 @@ public final class TagService {
     /// Reads a sector trailer and returns it with both keys replaced and the access bits intact.
     ///
     /// Read-modify-write, never authored from scratch. On a real card key A reads back as zeros
-    /// (chip behaviour) and is overwritten anyway; bytes 6..9 are the ones that must survive, and
-    /// an all-zero access field is treated as a failed read rather than as data — writing
-    /// `00 00 00` access bits is one of the few genuinely unrecoverable mistakes available here.
+    /// (chip behaviour) and is overwritten anyway; bytes 6..8 are the access bits and byte 9 the
+    /// general-purpose byte, and all four must survive untouched.
+    ///
+    /// The access bits are validated, not merely checked for zeros. MIFARE stores C1/C2/C3 twice —
+    /// plain and inverted — across bytes 6, 7 and 8, and the chip **permanently locks the sector**
+    /// if the two copies disagree. A single corrupted bit from a flaky read would otherwise sail
+    /// through and be written back, destroying the sector. An earlier version of this guard
+    /// rejected exactly one value (`00 00 00 00`), which let every other corruption past, and it
+    /// spanned bytes 6...9, so zeroed access bits still passed whenever the GPB was non-zero.
     private func updatedTrailer(block: Int, key: MifareKey) throws -> [UInt8] {
         var trailer = try card.readBlock(block)
         guard trailer.count == MifareClassicCard.blockSize else {
             throw PCSCError.truncatedResponse(length: trailer.count)
         }
-        guard Array(trailer[6...9]) != [0x00, 0x00, 0x00, 0x00] else {
+        guard Self.accessBitsAreSelfConsistent(Array(trailer[6...8])) else {
             throw TagError.unsafeTrailer(block: block)
         }
         trailer.replaceSubrange(0..<6, with: key.bytes)     // key A
         trailer.replaceSubrange(10..<16, with: key.bytes)   // key B
         return trailer                                       // bytes 6..9 untouched
+    }
+
+    /// True when the three access bytes carry a consistent plain/inverted encoding.
+    ///
+    /// Layout (MF1S50, §8.7.2):
+    ///
+    ///     byte 6: ~C2[3..0] ~C1[3..0]
+    ///     byte 7:  C1[3..0] ~C3[3..0]
+    ///     byte 8:  C3[3..0]  C2[3..0]
+    ///
+    /// so each nibble must be the complement of its partner. The factory value `FF 07 80`
+    /// satisfies this; `FF 07 00`, `00 00 00` and any single-bit corruption do not.
+    static func accessBitsAreSelfConsistent(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 3 else { return false }
+        let b6 = bytes[0], b7 = bytes[1], b8 = bytes[2]
+        let c1 = (b7 >> 4) & 0x0F, c1Inverted = b6 & 0x0F
+        let c2 = b8 & 0x0F,        c2Inverted = (b6 >> 4) & 0x0F
+        let c3 = (b8 >> 4) & 0x0F, c3Inverted = b7 & 0x0F
+        return c1 == (~c1Inverted & 0x0F)
+            && c2 == (~c2Inverted & 0x0F)
+            && c3 == (~c3Inverted & 0x0F)
     }
 
     // MARK: - Sector 2 helpers

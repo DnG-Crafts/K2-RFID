@@ -17,6 +17,9 @@ let exitCode = TestDriver.run([
     spoolRecordValidationTests,
     spoolRecordGoldenTests,
     tagServiceTests,
+    writeSafetyTests,
+    integrityTests,
+    sshInvocationSafetyTests,
 
     // Material database
     materialDatabaseTests,

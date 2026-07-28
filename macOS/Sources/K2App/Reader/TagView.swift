@@ -96,7 +96,7 @@ struct TagView: View {
         .sheet(item: $model.pendingPlan) { plan in
             WriteConfirmationSheet(plan: plan, settings: settings) { confirmed in
                 if confirmed {
-                    Task { await model.commitWrite(plan) }
+                    Task { await model.commitWrite(plan, allowTrailerWrite: settings.advancedTagOperations) }
                 } else {
                     model.cancelPendingWrite()
                 }
@@ -423,13 +423,16 @@ private struct WriteConfirmationSheet: View {
     /// Per-write acknowledgement. Always starts off, even for someone programming a batch, so a
     /// trailer write is never a single click.
     @State private var trailerAcknowledged = false
+    /// Advanced opt-in held locally for the lifetime of the sheet. Committed to `AppSettings`
+    /// only when the write is actually confirmed — see the toggle for why.
+    @State private var trailerAdvancedLocal = false
     @FocusState private var cancelFocused: Bool
 
     /// Two independent gates on a trailer write, per D-006: the persistent advanced opt-in, and
     /// this one write's acknowledgement.
     private var canWrite: Bool {
         guard plan.requiresTrailerWrite else { return true }
-        return settings.advancedTagOperations && trailerAcknowledged
+        return trailerAdvancedLocal && trailerAcknowledged
     }
 
     var body: some View {
@@ -453,7 +456,10 @@ private struct WriteConfirmationSheet: View {
         .padding(Theme.Spacing.xl)
         .frame(width: 620)
         .background(Theme.background)
-        .onAppear { cancelFocused = true }
+        .onAppear {
+            cancelFocused = true
+            trailerAdvancedLocal = settings.advancedTagOperations
+        }
     }
 
     private var header: some View {
@@ -545,16 +551,20 @@ private struct WriteConfirmationSheet: View {
                 .foregroundStyle(Theme.secondaryLabel)
                 .fixedSize(horizontal: false, vertical: true)
             Divider()
-            // Gate 1 — the persistent advanced opt-in. Nothing in this app writes a sector
-            // trailer while it is off. Also on the Auto-Write card in Write mode.
-            Toggle("Allow writing sector keys (advanced)", isOn: $settings.advancedTagOperations)
+            // Gate 1 — advanced opt-in, held LOCALLY while the sheet is open.
+            //
+            // It deliberately does not write through to AppSettings here. Binding it straight to
+            // the persistent setting meant a user who ticked it to satisfy the gate and then
+            // pressed Cancel had silently enabled unattended, irreversible trailer writes for
+            // every future blank tag. It is committed only if this write is confirmed.
+            Toggle("Allow writing sector keys (advanced)", isOn: $trailerAdvancedLocal)
                 .toggleStyle(.checkbox)
-                .help("Also on the Auto-Write card. Stays on until you turn it off.")
+                .help("Applies to this write. Cancelling leaves your saved setting unchanged.")
             // Gate 2 — this write only. Resets every time the sheet opens.
             Toggle("I understand this permanently changes the tag's sector 1 key",
                    isOn: $trailerAcknowledged)
                 .toggleStyle(.checkbox)
-                .disabled(!settings.advancedTagOperations)
+                .disabled(!trailerAdvancedLocal)
         }
         .padding(Theme.Spacing.m)
         .background(Theme.warning.opacity(0.10),
@@ -581,7 +591,12 @@ private struct WriteConfirmationSheet: View {
             Button("Cancel") { completion(false) }
                 .keyboardShortcut(.cancelAction)
                 .focused($cancelFocused)
-            Button(plan.requiresTrailerWrite ? "Program Tag" : "Write Tag") { completion(true) }
+            Button(plan.requiresTrailerWrite ? "Program Tag" : "Write Tag") {
+                // Persist the advanced opt-in only now, on an actual confirmation. Cancelling
+                // must leave the saved setting exactly as it was.
+                if trailerAdvancedLocal { settings.advancedTagOperations = true }
+                completion(true)
+            }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canWrite)
                 .help(canWrite

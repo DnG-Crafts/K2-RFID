@@ -16,7 +16,10 @@ func usage() {
       k2diag read               Read and decode a spool tag
       k2diag write [--material 01001] [--color 00A651] [--length 1kg]
                    [--serial 000001] [--printer-type ""] [--confirm]
+                   [--allow-key-write]
                                 Write a spool record. Dry run unless --confirm.
+                                A blank tag also needs --allow-key-write, which
+                                rewrites its sector keys irreversibly.
 
     Only `write --confirm` modifies a tag; everything else is read-only.
     """)
@@ -246,7 +249,9 @@ case "write":
         }
         do {
             let service = try TagService(session: session)
-            result = try service.writeTag(record: record, printerType: printerType)
+            result = try service.writeTag(record: record,
+                                          printerType: printerType,
+                                          allowTrailerWrite: args.contains("--allow-key-write"))
         } catch PCSCError.noCard {
             print("Tag left the reader mid-write — hold it flat and still (attempt \(attempt)/5).")
             usleep(700_000)

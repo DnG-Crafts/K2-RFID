@@ -140,11 +140,17 @@ let sshInvocationTests = TestSuite(name: "SSHTransport invocation (SPEC-04 §11.
     test("upload stages, verifies the byte count, chmods, then renames") { t in
         let operation = SSHOperation.upload(path: "/mnt/UDISK/creality/userdata/box/material_database.json",
                                             byteCount: 4242)
-        let expected = "cat > '/mnt/UDISK/creality/userdata/box/material_database.json.k2rfid-tmp'"
+        // `sync` because the printer is rebooted seconds later and an unsynced rename on its
+        // flash filesystem can leave a zero-length database. The `|| { rm -f …; false; }` wrapper
+        // stops a failed size check stranding a 478 KB temp file on a small volume, while keeping
+        // the exit-1 signature that `classify` reads.
+        let expected = "{ cat > '/mnt/UDISK/creality/userdata/box/material_database.json.k2rfid-tmp'"
             + " && [ \"$(wc -c < '/mnt/UDISK/creality/userdata/box/material_database.json.k2rfid-tmp')\" -eq 4242 ]"
             + " && chmod 644 '/mnt/UDISK/creality/userdata/box/material_database.json.k2rfid-tmp'"
             + " && mv -f '/mnt/UDISK/creality/userdata/box/material_database.json.k2rfid-tmp'"
             + " '/mnt/UDISK/creality/userdata/box/material_database.json'"
+            + " && sync; }"
+            + " || { rm -f '/mnt/UDISK/creality/userdata/box/material_database.json.k2rfid-tmp'; false; }"
         // The mode is 0644 root:root, matching the SCP `C0644` control record both existing
         // clients send (SPEC-04 §1.6).
         t.equal(operation.remoteCommand, expected)
@@ -182,7 +188,7 @@ let sshInvocationTests = TestSuite(name: "SSHTransport invocation (SPEC-04 §11.
             "-o", "PreferredAuthentications=password,keyboard-interactive",
             "-o", "PubkeyAuthentication=no",
             "-o", "IdentitiesOnly=yes",
-            "-o", "UserKnownHostsFile=/tmp/k2rfid-test/known_hosts",
+            "-o", "UserKnownHostsFile=\"/tmp/k2rfid-test/known_hosts\"",
             "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=5",
@@ -205,8 +211,11 @@ let sshInvocationTests = TestSuite(name: "SSHTransport invocation (SPEC-04 §11.
         t.expect(joined.contains("-F /dev/null"), "the user's ssh_config is bypassed")
         t.expect(joined.contains("GlobalKnownHostsFile=/dev/null"), "system known_hosts bypassed")
         t.expect(!joined.contains(".ssh/known_hosts"), "must never name the user's known_hosts")
-        t.expect(invocation.arguments.contains("UserKnownHostsFile=\(SSHConfiguration.defaultKnownHostsPath)"),
-                 "uses the app-private trust store")
+        // Quoted on purpose: the default path contains a space ("Application Support") and
+        // UserKnownHostsFile takes a whitespace-separated LIST, so an unquoted value made ssh
+        // pin into a stray file in the user's ~/Library and leave this store empty.
+        t.expect(invocation.arguments.contains("UserKnownHostsFile=\"\(SSHConfiguration.defaultKnownHostsPath)\""),
+                 "uses the app-private trust store, quoted so a space cannot split it")
         t.expect(SSHConfiguration.defaultKnownHostsPath.contains("Application Support/K2RFID"),
                  "app-private path is under Application Support, got \(SSHConfiguration.defaultKnownHostsPath)")
         t.expect(joined.contains("PubkeyAuthentication=no"), "never offers the user's keys")

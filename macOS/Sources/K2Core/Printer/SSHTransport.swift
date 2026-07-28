@@ -138,10 +138,17 @@ public enum SSHOperation: Equatable, Sendable {
             let destination = SSHShell.quote(path)
             // `wc -c` exists on busybox. The `[ … ]` guard is what makes a short write fail
             // *before* the rename rather than after it.
-            return "cat > \(staging)"
+            // `sync` matters: the printer is rebooted shortly after this returns, and on its
+            // flash filesystem an unsynced rename can leave a zero-length database — exactly the
+            // corruption the staging dance exists to prevent.
+            // The `|| { rm -f …; false; }` wrapper stops a failed size check stranding a 478 KB
+            // temp file on a small volume, while preserving the exit-1 signature `classify` reads.
+            return "{ cat > \(staging)"
                  + " && [ \"$(wc -c < \(staging))\" -eq \(byteCount) ]"
                  + " && chmod 644 \(staging)"
                  + " && mv -f \(staging) \(destination)"
+                 + " && sync; }"
+                 + " || { rm -f \(staging); false; }"
         case .download(let path):
             return "cat \(SSHShell.quote(path))"
         case .run(let command):
@@ -250,7 +257,13 @@ public final class SSHTransport: PrinterTransport, CustomStringConvertible {
         arguments += ["-o", "IdentitiesOnly=yes"]
 
         // App-private trust store, both files pinned so nothing falls back to the user's.
-        arguments += ["-o", "UserKnownHostsFile=\(configuration.knownHostsPath)"]
+        //
+        // The value MUST be quoted. UserKnownHostsFile takes a whitespace-separated LIST, and the
+        // default path contains a space ("Application Support"), so an unquoted value made ssh
+        // pin the host into a stray file called `Application` inside the user's ~/Library while
+        // the real store stayed empty — which also meant "Trust New Identity" could never clear
+        // a pin, because ssh-keygen -R was pointed at the empty file. OpenSSH strips the quotes.
+        arguments += ["-o", "UserKnownHostsFile=\"\(configuration.knownHostsPath)\""]
         arguments += ["-o", "GlobalKnownHostsFile=/dev/null"]
         arguments += ["-o", "StrictHostKeyChecking=\(configuration.hostKeyPolicy.sshOptionValue)"]
 

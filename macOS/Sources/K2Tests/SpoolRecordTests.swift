@@ -509,7 +509,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
             let service = makeService(mock, cardType: type)
             t.throwsError(TagError.unsupportedCard(type)) { _ = try service.readTag() }
             t.throwsError(TagError.unsupportedCard(type)) {
-                _ = try service.writeTag(record: row1Record())
+                _ = try service.writeTag(record: row1Record(), allowTrailerWrite: true)
             }
             t.equal(mock.log.count, 0, "\(type): must refuse before sending any APDU")
         }
@@ -519,7 +519,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
         let mock = try makeMock(uid: [0x04, 0x1A, 0x2B, 0x3C, 0xDE, 0xAD, 0xBE])
         t.throwsError(TagError.unsupportedUID(length: 7)) { _ = try makeService(mock).readTag() }
         t.throwsError(TagError.unsupportedUID(length: 7)) {
-            _ = try makeService(mock).writeTag(record: row1Record())
+            _ = try makeService(mock).writeTag(record: row1Record(), allowTrailerWrite: true)
         }
         t.equal(writes(mock).count, 0, "nothing may be written to a tag we cannot key")
     },
@@ -531,7 +531,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
         let service = makeService(mock)
         let record = try SpoolRecord(materialId: "02001", colorRGB: "C12E1F", filamentLength: .g750)
 
-        let write = try service.writeTag(record: record, printerType: "K1C")
+        let write = try service.writeTag(record: record, printerType: "K1C", allowTrailerWrite: true)
         t.expect(!write.wasAlreadyProgrammed, "a factory tag is not yet programmed")
         t.expect(write.wroteTrailer, "first programming must key sector 1")
         t.expect(write.wroteSector2)
@@ -549,7 +549,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
 
     test("written blocks are byte-identical to the reference ciphertexts") { t in
         let mock = try makeMock()
-        _ = try makeService(mock).writeTag(record: row1Record(), printerType: "K2")
+        _ = try makeService(mock).writeTag(record: row1Record(), printerType: "K2", allowTrailerWrite: true)
         t.equal(mock.blocks[4].hexString, readmeRow1Block4, "block 4")
         t.equal(mock.blocks[5].hexString, readmeRow1Block5, "block 5")
         t.equal(mock.blocks[6].hexString, readmeRow1Block6, "block 6")
@@ -565,7 +565,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
         mock.setBlock(4, to: marker)
         mock.setBlock(5, to: marker)
 
-        let result = try makeService(mock).writeTag(record: row1Record())
+        let result = try makeService(mock).writeTag(record: row1Record(), allowTrailerWrite: true)
         t.equal(result.backup.count, MifareClassicCard.sectorCount, "every sector must be visited")
         guard let sector1 = t.unwrap(result.backup.first { $0.sector == 1 }, "sector 1 backup") else { return }
         t.equal(sector1.blocks[4], marker, "backup must hold the pre-write bytes")
@@ -579,7 +579,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
     test("the backup records sectors it could not authenticate rather than dropping them") { t in
         let mock = try makeMock()
         mock.unauthenticatableSectors = [5, 9]
-        let result = try makeService(mock).writeTag(record: row1Record())
+        let result = try makeService(mock).writeTag(record: row1Record(), allowTrailerWrite: true)
         t.equal(result.backup.count, 16)
         t.expect(result.backup.first { $0.sector == 5 }?.authFailed == true, "sector 5 must be flagged")
         t.expect(result.backup.first { $0.sector == 9 }?.authFailed == true, "sector 9 must be flagged")
@@ -590,7 +590,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
 
     test("first write installs the derived key in both slots and preserves the access bits") { t in
         let mock = try makeMock()
-        let result = try makeService(mock).writeTag(record: row1Record())
+        let result = try makeService(mock).writeTag(record: row1Record(), allowTrailerWrite: true)
         let key = try derivedKey()
         t.expect(result.wroteTrailer)
         t.equal(mock.blocks[7].hexString, (key.bytes + [0xFF, 0x07, 0x80, 0x69] + key.bytes).hexString)
@@ -604,7 +604,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
         let mock = try makeMock()
         // A card whose sector 1 was configured with different access bits: they must survive.
         mock.setBlock(7, to: [0, 0, 0, 0, 0, 0, 0x78, 0x77, 0x88, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
-        _ = try makeService(mock).writeTag(record: row1Record())
+        _ = try makeService(mock).writeTag(record: row1Record(), allowTrailerWrite: true)
         t.equal(Array(mock.blocks[7][6...9]), [0x78, 0x77, 0x88, 0xC1],
                 "read-modify-write must not substitute the transport configuration")
     },
@@ -616,7 +616,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
         let mock = try makeMock()
         mock.setBlock(7, to: [UInt8](repeating: 0, count: 16))
         t.throwsError(TagError.unsafeTrailer(block: 7)) {
-            _ = try makeService(mock).writeTag(record: row1Record())
+            _ = try makeService(mock).writeTag(record: row1Record(), allowTrailerWrite: true)
         }
         t.expect(!writes(mock).contains { $0.block == 7 }, "the trailer must not have been written")
     },
@@ -638,7 +638,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
 
     test("block 0 is never written") { t in
         let mock = try makeMock()
-        _ = try makeService(mock).writeTag(record: row1Record(), printerType: "K2")
+        _ = try makeService(mock).writeTag(record: row1Record(), printerType: "K2", allowTrailerWrite: true)
         t.expect(!writes(mock).contains { $0.block == 0 }, "the manufacturer block must never be a target")
         // And the layer below refuses it outright, so no future caller can slip one through.
         let card = MifareClassicCard(transport: mock)
@@ -649,14 +649,14 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
 
     test("only blocks 4,5,6,7,8,9,10 are ever written") { t in
         let mock = try makeMock()
-        _ = try makeService(mock).writeTag(record: row1Record(), printerType: "K2")
+        _ = try makeService(mock).writeTag(record: row1Record(), printerType: "K2", allowTrailerWrite: true)
         t.equal(Set(writes(mock).map(\.block)), Set([4, 5, 6, 7, 8, 9, 10]))
     },
 
     test("a locked sector 2 does not abort the write, but is reported") { t in
         let mock = try makeMock()
         mock.unauthenticatableSectors = [2]
-        let result = try makeService(mock).writeTag(record: row1Record(), printerType: "K2")
+        let result = try makeService(mock).writeTag(record: row1Record(), printerType: "K2", allowTrailerWrite: true)
         t.expect(!result.wroteSector2, "the skip must be visible to the caller")
         t.equal(mock.blocks[4].hexString, readmeRow1Block4, "sector 1 must still be written")
         t.expect(!writes(mock).contains { $0.block == 8 })
@@ -665,7 +665,7 @@ let tagServiceTests = TestSuite(name: "Tag service", cases: [
     test("an invalid printer type is rejected before anything is written") { t in
         let mock = try makeMock()
         t.throwsError(TagError.invalidPrinterType("Küche")) {
-            _ = try makeService(mock).writeTag(record: row1Record(), printerType: "Küche")
+            _ = try makeService(mock).writeTag(record: row1Record(), printerType: "Küche", allowTrailerWrite: true)
         }
         t.equal(writes(mock).count, 0, "validation must precede the first write APDU")
     },

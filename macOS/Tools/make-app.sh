@@ -103,8 +103,17 @@ if [[ -d "${K2CORE_BUNDLE}" ]]; then
         fi
     done
     echo "    material seeds: ${seeded} of 3"
+    # Hard-fail. A bundle missing its seeds is a dead end on first run: BundledMaterialSeed's
+    # fallback resolves a build-machine #filePath that does not exist on the user's Mac, so the
+    # catalogue is simply empty with no way to populate it. Shipping that silently is worse than
+    # not shipping.
+    if [[ "${seeded}" -ne 3 ]]; then
+        echo "make-app.sh: only ${seeded} of 3 material seeds were copied; refusing to ship an app that cannot seed its catalogue" >&2
+        exit 1
+    fi
 else
-    echo "    material seeds: skipped (no K2Core resource bundle)" >&2
+    echo "make-app.sh: no K2Core resource bundle at ${K2CORE_BUNDLE}; the app would ship with no colour table and no material seeds" >&2
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------- icon
@@ -220,7 +229,13 @@ codesign --verify --verbose=1 "${APP_BUNDLE}" 2>&1 | sed 's/^/    /'
 # ---------------------------------------------------------------------------- verify
 
 echo "==> Verifying bundle"
-for required in "Contents/MacOS/${APP_NAME}" "Contents/Info.plist" "Contents/PkgInfo"; do
+# The resource bundle is verified too: without colors.bin every colour lookup throws, and without
+# the seeds the catalogue starts empty and cannot recover.
+for required in "Contents/MacOS/${APP_NAME}" "Contents/Info.plist" "Contents/PkgInfo" \
+                "Contents/Resources/${APP_NAME}_K2Core.bundle/colors.bin" \
+                "Contents/Resources/${APP_NAME}_K2Core.bundle/k1.json" \
+                "Contents/Resources/${APP_NAME}_K2Core.bundle/k2.json" \
+                "Contents/Resources/${APP_NAME}_K2Core.bundle/hi.json"; do
     if [[ ! -e "${APP_BUNDLE}/${required}" ]]; then
         echo "make-app.sh: missing ${required}" >&2
         exit 1

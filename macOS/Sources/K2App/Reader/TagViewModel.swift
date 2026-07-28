@@ -902,7 +902,14 @@ final class TagViewModel: ObservableObject {
     /// discards — it returns `Void` and produces no `TagReadResult` to reuse — so this is the read
     /// that produces one. It costs one extra authenticate plus six block reads on a session that
     /// is already open.
-    func commitWrite(_ plan: WritePlan) async {
+    /// - Parameter allowTrailerWrite: authorises the irreversible sector-key rewrite a blank tag
+    ///   needs. K2Core enforces this too, from its own runtime decision, so a stale UI snapshot
+    ///   cannot let one through.
+    /// The most recent pre-write dump, captured even when the write then failed. This is the only
+    /// record of what a tag held before an aborted or partial write.
+    @Published private(set) var lastWriteBackup: [MifareClassicCard.SectorDump] = []
+
+    func commitWrite(_ plan: WritePlan, allowTrailerWrite: Bool) async {
         guard !activity.isRunning else { return }
         activity = .writing
         pendingPlan = nil
@@ -921,9 +928,15 @@ final class TagViewModel: ObservableObject {
                 guard identity.uid == plan.uid else {
                     throw WriteAbort.tagChanged(expected: plan.uid, found: identity.uid)
                 }
+                // Captured via the callback so it survives a throw; a backup reachable only
+                // through a successful return is absent exactly when it is needed.
+                var captured: [MifareClassicCard.SectorDump] = []
+                defer { Task { @MainActor [captured] in self.lastWriteBackup = captured } }
                 let service = try TagService(session: session)
                 let result = try service.writeTag(record: plan.record,
-                                                  printerType: plan.printerTypeString)
+                                                  printerType: plan.printerTypeString,
+                                                  allowTrailerWrite: allowTrailerWrite,
+                                                  onBackup: { captured = $0 })
                 // Same session, immediately after the write. A failure here is *not* a write
                 // failure and must never be reported as one, so it is captured rather than thrown.
                 return (WriteSummary(result, plan: plan), Result { try service.readTag() })
@@ -1080,7 +1093,7 @@ final class TagViewModel: ObservableObject {
                            + "confirmation, so auto-write stopped here.")
             return
         }
-        await commitWrite(plan)
+        await commitWrite(plan, allowTrailerWrite: allowTrailerWrite)
     }
 
     // MARK: Recently used colours

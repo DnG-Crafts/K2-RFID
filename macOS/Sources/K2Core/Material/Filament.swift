@@ -70,8 +70,13 @@ public enum JSONValue: Codable, Hashable, Sendable {
     public var intValue: Int? {
         switch self {
         case let .int(v): return v
-        case let .double(v): return Int(v)
-        case let .string(v): return Int(v) ?? Double(v).map(Int.init)
+        // Int(Double) TRAPS when the value does not fit; a database carrying 1e300 would abort
+        // the process rather than fail to decode. Int(exactly:) after truncation returns nil.
+        case let .double(v): return v.isFinite ? Int(exactly: v.rounded(.towardZero)) : nil
+        case let .string(v):
+            if let direct = Int(v) { return direct }
+            guard let d = Double(v), d.isFinite else { return nil }
+            return Int(exactly: d.rounded(.towardZero))
         default: return nil
         }
     }
