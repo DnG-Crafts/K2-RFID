@@ -1,5 +1,3 @@
 .build/
-*.xcodeproj
-
-# Release artifacts: built on demand, never committed.
 dist/
+.DS_Store
