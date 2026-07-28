@@ -59,6 +59,25 @@ Status at last update: **169 automated tests passing**, 0 failing.
 | Write to a physical tag | — | **NOT YET RUN — needs user consent** |
 | Read back a tag we wrote | — | **NOT YET RUN — blocked on the above** |
 
+## Hardware-in-the-loop (executed against a real Creality K2 Plus, 192.168.10.198)
+
+Read-only. Nothing was written to the printer and it was not rebooted.
+
+| Scenario | Result |
+|---|---|
+| Reachability, port 22 | pass |
+| SSH server identity | Dropbear on `K2Plus-E1DB`, Linux 5.4.61 armv7l |
+| Algorithm negotiation | `curve25519-sha256` / `ssh-ed25519` / `chacha20-poly1305` — **modern; no legacy relaxation needed** |
+| Password auth via askpass FIFO | pass — our credential mechanism works against real Dropbear |
+| K2 database path `/mnt/UDISK/creality/userdata/box/` | **confirmed** |
+| K1 path `/usr/data/creality/userdata/box/` | absent, as expected on a K2 |
+| **`sftp-server` present?** | **NO — `cat`-based transfer was essential, `scp` would fail** |
+| Upload deps (`wc -c`, `mv`, `chmod`) | all present; `printf test \| wc -c` → 4 |
+| `/bin/sh` | busybox |
+| Live database retrieved | 478,873 bytes, 98 records, version `1784284303` |
+| Our parser vs. the real database | pass — decodes, and round-trips **20** base keys + ~90 kvParam keys per record with zero loss |
+| Upload / reboot | **NOT RUN — would modify the printer** |
+
 ## UI scenarios (pending UI-01 / UI-02)
 
 | Flow | Scenario | Status |
@@ -79,5 +98,8 @@ Status at last update: **169 automated tests passing**, 0 failing.
 
 - **No end-to-end write has been performed on physical hardware.** This is the single most
   important remaining validation and requires explicit user consent before writing to a real tag.
-- **No Creality printer is available**, so printer-side acceptance of a written tag and the
-  SSH upload flow are unverifiable here; both are covered only by mocks.
+- **No upload has been performed to the printer.** Connectivity, auth, paths, shell
+  capabilities and the database format are all now verified against real hardware, but the
+  write path itself (upload + reboot) has not been exercised and needs user consent.
+- **Printer-side acceptance of a written tag** remains unverified — that needs a written tag
+  and a print job.

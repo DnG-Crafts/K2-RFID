@@ -19,6 +19,7 @@ let exitCode = TestDriver.run([
 
     // Material database
     materialDatabaseTests,
+    realPrinterDatabaseTests,
 
     // Colour matching
     colorTableTests,
