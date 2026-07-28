@@ -11,6 +11,9 @@ import K2Core
 /// scattered across the Upload and Update dialogs live in one place.
 struct PrintersView: View {
     @ObservedObject var model: PrinterViewModel
+    // RootView attaches `.toast(env.toasts)` once per scene, so this view forwards its
+    // view-model's messages into that shared centre rather than presenting its own overlay.
+    @EnvironmentObject private var toasts: ToastCenter
 
     @State private var hasLoaded = false
 
@@ -71,7 +74,11 @@ struct PrintersView: View {
                 """)
             }
         }
-        .toast($model.toast)
+        .onChange(of: model.toast) { _, message in
+            guard let message else { return }
+            toasts.show(message)
+            model.toast = nil
+        }
     }
 
     // MARK: - States

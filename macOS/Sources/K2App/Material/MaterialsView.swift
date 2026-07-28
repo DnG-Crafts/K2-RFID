@@ -14,6 +14,9 @@ import K2Core
 /// window, the sidebar and the menu bar.
 struct MaterialsView: View {
     @ObservedObject var model: MaterialsViewModel
+    // RootView attaches `.toast(env.toasts)` once per scene, so this view forwards its
+    // view-model's messages into that shared centre rather than presenting its own overlay.
+    @EnvironmentObject private var toasts: ToastCenter
 
     @State private var hasLoaded = false
 
@@ -50,7 +53,11 @@ struct MaterialsView: View {
         } message: {
             Text(deletionMessage)
         }
-        .toast($model.toast)
+        .onChange(of: model.toast) { _, message in
+            guard let message else { return }
+            toasts.show(message)
+            model.toast = nil
+        }
     }
 
     // MARK: - Content states
@@ -362,90 +369,5 @@ struct MaterialsView: View {
 
     private func revealStorage() {
         NSWorkspace.shared.activateFileViewerSelecting([model.storage.directory])
-    }
-}
-
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-// MARK: - TODO(merge): UI-01 fallbacks — DELETE THIS WHOLE BLOCK WHEN MERGING WITH UI-01
-//
-// UI-01 owns `DesignSystem.swift` (`enum Theme`) and the `.toast(…)` view modifier. Neither file
-// exists in this worktree, so these minimal stand-ins exist only so `swift build` is green here.
-// They are declared at internal visibility *on purpose*: at merge time the duplicate declarations
-// will fail to compile, which is a loud, local, 30-second fix — far better than two silently
-// diverging design systems.
-//
-// Consumed from UI-01: Theme.accent, Theme.danger, Theme.warning, Theme.cornerRadius,
-//                      ToastMessage, View.toast(_:)
-// Deliberately NOT consumed: Theme.background, Theme.surface, Theme.spacing — the screens use
-//                      `.formStyle(.grouped)`, system materials and default spacing, which is what
-//                      SPEC/03-ui.md §8.3 asks for ("do not hardcode light values").
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-// TODO(merge): replace with UI-01's version (DesignSystem.swift)
-enum Theme {
-    /// Light/dark pair. SPEC/03-ui.md §8.3: keep `#1976D2` as the brand accent but lighten it on
-    /// dark, or the app is unreadable in Dark Mode. The dark values are the light hues raised in
-    /// lightness until they clear 4.5:1 against the dark window background.
-    private static func adaptive(light: (Double, Double, Double),
-                                 dark: (Double, Double, Double)) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            let (r, g, b) = isDark ? dark : light
-            return NSColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: 1)
-        })
-    }
-
-    /// `#1976D2` — the Windows primary accent (SPEC/03-ui.md §3.1); `#4A9EEA` on dark.
-    static let accent = adaptive(light: (0x19, 0x76, 0xD2), dark: (0x4A, 0x9E, 0xEA))
-    /// `#990000` — the error toast fill; lightened to `#FF6B6B` on dark.
-    static let danger = adaptive(light: (0x99, 0x00, 0x00), dark: (0xFF, 0x6B, 0x6B))
-    /// `#CD5C5C` (IndianRed) — the soft "this is destructive" cue; `#E88B8B` on dark.
-    static let warning = adaptive(light: (0xCD, 0x5C, 0x5C), dark: (0xE8, 0x8B, 0x8B))
-    static let background = Color(nsColor: .windowBackgroundColor)
-    static let surface = Color(nsColor: .controlBackgroundColor)
-    static let cornerRadius: CGFloat = 8
-    enum spacing {
-        static let small: CGFloat = 6
-        static let medium: CGFloat = 12
-        static let large: CGFloat = 20
-    }
-}
-
-// TODO(merge): replace with UI-01's version (Common/Toast.swift)
-struct ToastMessage: Identifiable, Equatable {
-    let id = UUID()
-    var text: String
-    var isError: Bool
-
-    init(_ text: String, isError: Bool = false) {
-        self.text = text
-        self.isError = isError
-    }
-}
-
-// TODO(merge): replace with UI-01's version (Common/Toast.swift)
-extension View {
-    func toast(_ item: Binding<ToastMessage?>) -> some View {
-        overlay(alignment: .bottom) {
-            if let message = item.wrappedValue {
-                Text(message.text)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(message.isError ? Theme.danger : Color(nsColor: .darkGray),
-                                in: Capsule())
-                    .padding(.bottom, 30)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .accessibilityAddTraits(.isStaticText)
-                    .accessibilityLabel(message.text)
-                    .task(id: message.id) {
-                        try? await Task.sleep(nanoseconds: message.isError ? 3_500_000_000 : 2_000_000_000)
-                        item.wrappedValue = nil
-                    }
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: item.wrappedValue?.id)
     }
 }

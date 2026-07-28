@@ -57,6 +57,9 @@ func describe(_ session: CardSession) -> (CardType, [UInt8]) {
 let args = Array(CommandLine.arguments.dropFirst())
 let command = args.first ?? "help"
 
+// Every command runs inside this handler: an uncaught throw at top level becomes a Swift
+// fatalError with a stack trace, which is useless to someone holding a tag against a reader.
+do {
 switch command {
 case "readers":
     guard let ctx = openContext() else { exit(1) }
@@ -228,11 +231,31 @@ case "write":
     }
 
     guard let ctx = openContext() else { exit(1) }
-    guard let session = waitForCard(ctx) else { print("Timed out."); exit(2) }
-    let (_, uid) = describe(session)
-    _ = uid
-    let service = try TagService(session: session)
-    let result = try service.writeTag(record: record, printerType: printerType)
+
+    // A tag lifted off the antenna mid-write surfaces as noCard. That is a handling problem,
+    // not a crash: keep the record, wait for the tag to come back, and try again.
+    var result: TagWriteResult?
+    var attempt = 0
+    while result == nil && attempt < 5 {
+        attempt += 1
+        guard let session = waitForCard(ctx, timeout: 180) else { print("Timed out."); exit(2) }
+        let (type, _) = describe(session)
+        guard type.isSupported else {
+            print("\nThis is a \(type). Only MIFARE Classic 1K carries the Creality layout.")
+            exit(3)
+        }
+        do {
+            let service = try TagService(session: session)
+            result = try service.writeTag(record: record, printerType: printerType)
+        } catch PCSCError.noCard {
+            print("Tag left the reader mid-write — hold it flat and still (attempt \(attempt)/5).")
+            usleep(700_000)
+        }
+    }
+    guard let result else {
+        print("\nGave up after \(attempt) attempts: the tag kept leaving the field.")
+        exit(4)
+    }
 
     print("\nWrite complete.")
     print("  already programmed: \(result.wasAlreadyProgrammed)")
@@ -244,4 +267,14 @@ case "write":
 
 default:
     usage()
+}
+} catch let error as PCSCError {
+    print("\nReader error: \(error.localizedDescription)")
+    exit(1)
+} catch let error as TagError {
+    print("\nTag error: \(error.description)")
+    exit(1)
+} catch {
+    print("\nFailed: \(error.localizedDescription)")
+    exit(1)
 }
