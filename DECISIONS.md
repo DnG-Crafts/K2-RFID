@@ -92,18 +92,32 @@ payload encryption, and decryption. Any future spec claim about tag bytes must b
 same way before it is trusted.
 
 ## D-009 — Scope: the app programs blank tags; it does not read Creality OEM tags
-**Context:** Hardware testing across four physical tags established this definitively, using
-brand-new PC/SC sessions per attempt so session poisoning could not confound the result:
+**Context:** Hardware testing across four physical tags. **This entry was originally stated far
+more confidently than the evidence supported, and is corrected here.**
 
-| Tag UID | Sector 0 | Sector 1 | Nature |
-|---|---|---|---|
-| `80A67939` | opens with key B / `FFFFFFFFFFFF` | locked | blank card |
-| `40C97A39` | locked | locked | Creality OEM |
-| `A0E67A39` | locked | locked | Creality OEM |
-| `F0A77939` | locked | locked | Creality OEM (green PLA) |
+| Tag UID | Result | Evidence quality |
+|---|---|---|
+| `80A67939` | opens with key B / `FFFFFFFFFFFF`; blank | sound |
+| `40C97A39` | **opens with its derived key** — a programmed tag, NOT locked | earlier "locked" reading was WRONG |
+| `A0E67A39` | unknown | tested before the session-reset fix; result unreliable |
+| `F0A77939` | locked against all six keys tried, both key types | sound — fresh PC/SC session per attempt |
 
-The OEM tags reject `FFFFFFFFFFFF`, the UID-derived key, the reversed-UID variant, all-zeros, the
-MAD key and the NFC Forum key — on both key A and key B, on every sector.
+**What went wrong in the original conclusion.** Three of the four tags were probed while
+`authenticateAny` still had the session-poisoning bug (see `MifareClassicCard.authenticateAny`):
+a single wrong-key attempt poisoned the card session, so every subsequent key reported failure
+regardless of correctness. That made programmed tags look permanently locked. Only `F0A77939` was
+retested with a brand-new PC/SC session per attempt, which is the sound test.
+
+`40C97A39` was later read and written successfully using its UID-derived key, proving it is an
+ordinary programmed tag. The generalisation "these are OEM tags nothing can read" was drawn from
+contaminated data and is withdrawn for two of the three.
+
+**What still stands:** `F0A77939` genuinely rejects `FFFFFFFFFFFF`, the UID-derived key, the
+reversed-UID variant, all-zeros, the MAD key and the NFC Forum key, on both key types, on every
+sector — tested cleanly. And the source-level fact is unchanged and decisive on its own: the
+Windows app knows exactly two keys (`KEY_DEFAULT` at `Utils.cs:25`, `CreateKey(uid)` at
+`MainForm.cs:235`), a grep finds no other 6-byte key literal in the tree, and Arduino and Android
+use the same two. So a tag whose sector 1 uses neither is out of reach of this toolchain.
 
 Verified at the source that the Windows app knows exactly two keys and no others:
 `KEY_DEFAULT = FFFFFFFFFFFF` (`Utils.cs:25`) and `encKey = CreateKey(uid)` (`MainForm.cs:235`).

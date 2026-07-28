@@ -54,7 +54,9 @@ Status at last update: **169 automated tests passing**, 0 failing.
 | UID read | `FF CA 00 00 00` | pass — 4 tags read |
 | Blank tag, factory key | fresh-session probe | pass — key B opens 15/16 sectors |
 | Full 16-sector dump | `k2diag dump` | pass |
-| **OEM tag, all known keys** | fresh-session probe, 6 keys × 2 types | **locked — see D-009** |
+| Tag `F0A77939`, all known keys | fresh-session probe, 6 keys × 2 types | locked — see D-009 |
+| Tags `40C97A39` / `A0E67A39` "locked" | earlier probe | **WITHDRAWN** — contaminated by the session-poisoning bug; `40C97A39` later read AND written fine |
+| **Write → verify → read back** | `k2diag write --confirm` then `k2diag read` | **PASS** — wrote `#FF0000` / serial `000042` to `40C97A39`, verified, fresh-session read returned exactly those bytes |
 | `SCARD_SHARE_DIRECT` | probe | unsupported on macOS (D-005) |
 | Write to a physical tag | — | **NOT YET RUN — needs user consent** |
 | Read back a tag we wrote | — | **NOT YET RUN — blocked on the above** |
@@ -96,8 +98,11 @@ Read-only. Nothing was written to the printer and it was not rebooted.
 
 ## Known gaps
 
-- **No end-to-end write has been performed on physical hardware.** This is the single most
-  important remaining validation and requires explicit user consent before writing to a real tag.
+- ~~No end-to-end write has been performed on physical hardware.~~ **DONE.** A write was
+  performed, verified against the tag, and confirmed by an independent fresh-session read. The
+  core read/write path is proven on real hardware.
+- **The UI displayed a stale record after writing**, which made three successful writes look like
+  failures. Cause: the retained-read feature plus per-UID auto-read suppression. Being fixed.
 - **No upload has been performed to the printer.** Connectivity, auth, paths, shell
   capabilities and the database format are all now verified against real hardware, but the
   write path itself (upload + reboot) has not been exercised and needs user consent.
