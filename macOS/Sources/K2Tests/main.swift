@@ -9,6 +9,7 @@ let exitCode = TestDriver.run([
     mifareGeometryTests,
     mifareCardTests,
     apduResponseTests,
+    readerDeviceTests,
 
     // Tag codec
     crealityCryptoTests,

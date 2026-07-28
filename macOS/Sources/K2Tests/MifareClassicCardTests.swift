@@ -284,3 +284,41 @@ let apduResponseTests = TestSuite(name: "APDU response parsing", cases: [
         t.equal(PCSCError.describeSW(0x90, 0x00), "Success")
     },
 ])
+
+// MARK: - Reader grouping
+//
+// A single ACS ACR1552 enumerates as two PC/SC slots. Reporting "2 readers" to a user who owns
+// one device is simply wrong, and it is what the first version of this CLI did.
+let readerDeviceTests = TestSuite(name: "Reader device grouping", cases: [
+    test("groups the real ACR1552's two slots into one device") { t in
+        let devices = ReaderDevice.group(slotNames: [
+            "ACS ACR1552 1S CL Reader(1)",
+            "ACS ACR1552 1S CL Reader(2)",
+        ])
+        t.equal(devices.count, 1, "one physical device")
+        t.equal(devices.first?.displayName, "ACS ACR1552 1S CL Reader")
+        t.equal(devices.first?.slotNames.count, 2, "two slots")
+        t.expect(devices.first?.hasMultipleSlots == true)
+    },
+
+    test("keeps genuinely distinct readers separate") { t in
+        let devices = ReaderDevice.group(slotNames: [
+            "ACS ACR1552 1S CL Reader(1)",
+            "ACS ACR122U PICC Interface(1)",
+        ])
+        t.equal(devices.count, 2, "two different devices")
+    },
+
+    test("leaves a name without a numeric suffix alone") { t in
+        t.equal(ReaderDevice.baseName(of: "Some Reader"), "Some Reader")
+        // Only a purely numeric suffix is a slot index; a descriptive one is part of the name.
+        t.equal(ReaderDevice.baseName(of: "Some Reader (Contactless)"), "Some Reader (Contactless)")
+    },
+
+    test("a single-slot reader is still one device") { t in
+        let devices = ReaderDevice.group(slotNames: ["ACS ACR122U PICC Interface(0)"])
+        t.equal(devices.count, 1)
+        t.equal(devices.first?.displayName, "ACS ACR122U PICC Interface")
+        t.expect(devices.first?.hasMultipleSlots == false, "one slot is not 'multiple'")
+    },
+])

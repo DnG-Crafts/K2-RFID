@@ -13,8 +13,12 @@ func usage() {
       k2diag dump [--keys HEX,HEX...]
                                 Dump every readable sector (default key FFFFFFFFFFFF)
       k2diag keys               Probe which keys and key types open each sector
+      k2diag read               Read and decode a spool tag
+      k2diag write [--material 01001] [--color 00A651] [--length 1kg]
+                   [--serial 000001] [--printer-type ""] [--confirm]
+                                Write a spool record. Dry run unless --confirm.
 
-    Reads only. This tool never writes to a tag.
+    Only `write --confirm` modifies a tag; everything else is read-only.
     """)
 }
 
@@ -56,12 +60,18 @@ let command = args.first ?? "help"
 switch command {
 case "readers":
     guard let ctx = openContext() else { exit(1) }
-    let names = (try? ctx.readerNames()) ?? []
-    if names.isEmpty {
+    // Group slots into physical devices: an ACR1552 exposes two PC/SC slots but is one reader.
+    let devices = (try? ctx.readerDevices()) ?? []
+    if devices.isEmpty {
         print("No readers connected.")
         exit(2)
     }
-    for (i, n) in names.enumerated() { print("[\(i)] \(n)") }
+    for (i, d) in devices.enumerated() {
+        print("[\(i)] \(d.displayName)")
+        if d.hasMultipleSlots {
+            print("      \(d.slotNames.count) slots on this device: \(d.slotNames.joined(separator: ", "))")
+        }
+    }
 
 case "watch":
     guard let ctx = openContext() else { exit(1) }
@@ -142,6 +152,95 @@ case "keys":
         let b = hits[.keyB] ?? "—"
         print("  \(String(format: "%02d", sector))    \(a.padding(toLength: 14, withPad: " ", startingAt: 0)) \(b)")
     }
+
+case "read":
+    guard let ctx = openContext() else { exit(1) }
+    guard let session = waitForCard(ctx) else { print("Timed out."); exit(2) }
+    _ = describe(session)
+    let service = try TagService(session: session)
+    let result = try service.readTag()
+
+    print("\nDerived key : \(result.derivedKey)")
+    print("Opened with : key\(result.sector1KeyType) \(result.sector1Key)")
+    print("Programmed  : \(result.isProgrammed ? "yes — carries the derived key" : "no — still on the factory key")")
+    print("\nSector 1 decrypted:")
+    print("  hex   : \(result.decryptedSector1.hexString)")
+    print("  ascii : |\(result.decryptedSector1.asciiDump)|")
+
+    if let record = result.record {
+        print("\nParsed record:")
+        print("  date          : \(record.date.month)\(record.date.day)\(record.date.year)")
+        print("  vendorId      : \(record.vendorId)")
+        print("  batch         : \(record.batch)")
+        print("  filamentId    : \(record.filamentId)")
+        print("  color         : \(record.color)")
+        print("  filamentLength: \(record.filamentLength)")
+        print("  serialNumber  : \(record.serialNumber)")
+        print("  reserve       : \(record.reserve)")
+        // Name the colour using the bundled table, ignoring the leading nibble.
+        if let matcher = try? ColorMatcher.shared(),
+           let name = try? matcher.nearestName(forHex: record.color) {
+            print("  colour name   : \(name ?? "—")")
+        }
+    } else {
+        print("\nNo valid record: \(result.recordError.map(String.init(describing:)) ?? "unknown")")
+        print("(expected on a blank tag)")
+    }
+    if let pt = result.printerType {
+        print("\nSector 2 printer type: \"\(pt)\"")
+    } else {
+        print("\nSector 2: unreadable")
+    }
+
+case "write":
+    func arg(_ name: String) -> String? {
+        guard let i = args.firstIndex(of: "--" + name), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+    let materialId = arg("material") ?? "01001"
+    let colorRGB = (arg("color") ?? "00A651").uppercased()
+    let lengthArg = arg("length") ?? "1kg"
+    let serial = arg("serial") ?? "000001"
+    let printerType = arg("printer-type") ?? ""
+    let confirmed = args.contains("--confirm")
+
+    let lengths: [String: FilamentLength] = [
+        "1kg": .kg1, "750g": .g750, "600g": .g600, "500g": .g500, "250g": .g250,
+    ]
+    guard let length = lengths[lengthArg.lowercased()] else {
+        print("Unknown --length \(lengthArg). Use one of: \(lengths.keys.sorted().joined(separator: ", "))")
+        exit(1)
+    }
+
+    let record = try SpoolRecord(materialId: materialId, colorRGB: colorRGB,
+                                 filamentLength: length, serialNumber: serial)
+    print("Record to write:")
+    print("  encoded : \(record.encoded)")
+    print("  material: \(materialId)   colour: #\(colorRGB)   length: \(lengthArg)   serial: \(serial)")
+    let cipher = try CrealityCrypto.encryptPayload(record.paddedPayload)
+    for (i, block) in cipher.enumerated() {
+        print("  block \(4 + i): \(block.hexStringSpaced)")
+    }
+
+    guard confirmed else {
+        print("\nDRY RUN — nothing was written. Re-run with --confirm to write to the tag.")
+        exit(0)
+    }
+
+    guard let ctx = openContext() else { exit(1) }
+    guard let session = waitForCard(ctx) else { print("Timed out."); exit(2) }
+    let (_, uid) = describe(session)
+    _ = uid
+    let service = try TagService(session: session)
+    let result = try service.writeTag(record: record, printerType: printerType)
+
+    print("\nWrite complete.")
+    print("  already programmed: \(result.wasAlreadyProgrammed)")
+    print("  wrote trailer     : \(result.wroteTrailer)")
+    print("  wrote sector 2    : \(result.wroteSector2)")
+    print("  blocks written    : \(result.writtenBlocks.keys.sorted())")
+    let readable = result.backup.filter { !$0.authFailed }.count
+    print("  backup captured   : \(readable)/16 sectors readable before writing")
 
 default:
     usage()
