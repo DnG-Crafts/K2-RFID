@@ -86,6 +86,20 @@ struct SpoolDraft: Equatable {
 
     var isValid: Bool { validationIssues.isEmpty }
 
+    /// Value equality that compares the colour by its encoded hex rather than by `Color`'s own
+    /// `Equatable`, which compares colour *providers*: two colours built from different spaces
+    /// that quantise to the same 8-bit triple are the same draft as far as a tag is concerned.
+    ///
+    /// Used to tell "the user has changed the form" from "the form is still what we put in it",
+    /// which decides whether a fresh read may adopt the form (see ``TagViewModel/draftIsEdited``).
+    func hasSameValues(as other: SpoolDraft) -> Bool {
+        materialID == other.materialID
+            && weight == other.weight
+            && serialNumber == other.serialNumber
+            && printerType == other.printerType
+            && colorHex == other.colorHex
+    }
+
     /// Builds the record, or throws the first `SpoolRecordError` the domain layer reports.
     func makeRecord() throws -> SpoolRecord {
         try SpoolRecord(materialId: materialID.trimmingCharacters(in: .whitespaces),
@@ -236,6 +250,24 @@ final class MaterialCatalog: ObservableObject {
     }
 }
 
+// MARK: - Prefill
+
+/// A snapshot of the last spool record read off a tag, kept so the write form can offer it once
+/// that tag is gone.
+///
+/// Deliberately a value copy rather than a reference to `TagReadResult`: it has to stay valid
+/// after the tag it came from has been lifted off the reader, and it must not be confused with
+/// "what is on the tag in hand right now".
+struct TagPrefill: Equatable {
+    let uid: [UInt8]
+    let record: SpoolRecord
+    /// Sector 2's plaintext printer string, when sector 2 was readable.
+    let printerType: String?
+
+    /// `70 4E 7C 39` — the spacing used everywhere else a UID is shown.
+    var uidSpaced: String { uid.hexStringSpaced }
+}
+
 // MARK: - View model
 
 /// Drives the tag read/write screen.
@@ -263,6 +295,16 @@ final class TagViewModel: ObservableObject {
         }
     }
 
+    /// Which half of the screen is showing.
+    ///
+    /// Lives here, not in a view's `@State`, for two reasons. It has to survive the view being
+    /// rebuilt — leaving the Tag screen for Materials and coming back would otherwise snap the
+    /// screen back to Read — and, more importantly, everything each mode shows (``lastRead``,
+    /// ``draft``, ``prefill``, ``writeOutcome``) already lives here, so mode belongs with it.
+    /// Switching modes therefore discards nothing in either direction: Write → Read → Write finds
+    /// the composed form untouched, Read → Write → Read finds the decoded record untouched.
+    @Published var mode: TagMode = .read
+
     @Published private(set) var activity: Activity = .idle
     /// The last successful read of the tag currently in hand.
     @Published private(set) var lastRead: TagReadResult?
@@ -278,6 +320,33 @@ final class TagViewModel: ObservableObject {
 
     /// Nearest named colour for the draft swatch, resolved off the main actor.
     @Published private(set) var draftColorName: String?
+
+    // MARK: Prefill from the last read
+
+    /// The last spool record this app successfully read, kept **after** the tag has left the
+    /// reader.
+    ///
+    /// That outliving is the whole point: the flow the write form exists for is "read the spool I
+    /// have, take that tag off, put a fresh tag on, write the same thing". ``lastRead`` is cleared
+    /// the moment the tag is lifted (it describes the tag in hand); this does not.
+    @Published private(set) var prefill: TagPrefill?
+
+    /// The UID whose values are currently loaded into ``draft``, when any. Drives the
+    /// "From tag 70 4E 7C 39" provenance note.
+    @Published private(set) var draftSourceUID: [UInt8]?
+
+    /// ``draft`` as this class last set it. Anything else means the user has typed or picked
+    /// something since, which is what stops a fresh read from overwriting composed work.
+    @Published private(set) var draftBaseline = SpoolDraft()
+
+    /// True when the form no longer matches what was last loaded into it.
+    var draftIsEdited: Bool { !draft.hasSameValues(as: draftBaseline) }
+
+    /// True when the form holds exactly the values read off ``prefill``'s tag.
+    var draftMatchesPrefill: Bool {
+        guard let prefill else { return false }
+        return draftSourceUID == prefill.uid && !draftIsEdited
+    }
 
     // MARK: Material cascade
 
@@ -300,6 +369,13 @@ final class TagViewModel: ObservableObject {
 
     /// UID the current `lastRead` belongs to, so a tag swap invalidates the panel.
     private var readUID: [UInt8]?
+
+    /// UID the automatic read has already fired for.
+    ///
+    /// Keyed on the UID, not on a "has read" flag, so a tag is read once per arrival: it is not
+    /// re-read while it sits on the antenna, a *different* tag is read immediately, and a failed
+    /// read stays failed instead of retrying in a loop against a tag that will not open.
+    private var autoReadUID: [UInt8]?
 
     private unowned let monitor: ReaderMonitor
     private let toasts: ToastCenter
@@ -388,7 +464,10 @@ final class TagViewModel: ObservableObject {
 
     // MARK: Card lifecycle
 
-    /// Clears everything derived from a tag. Called when the card leaves or is swapped.
+    /// Clears everything derived from the tag in hand. Called when the card leaves or is swapped.
+    ///
+    /// ``prefill``, ``draft`` and ``mode`` deliberately survive: they are the user's composition
+    /// and their memory of the last tag, neither of which the hardware owns.
     func cardChanged(to identity: CardIdentity?) {
         guard identity?.uid != readUID else { return }
         lastRead = nil
@@ -396,9 +475,29 @@ final class TagViewModel: ObservableObject {
         writeOutcome = nil
         pendingPlan = nil
         readUID = identity?.uid
+        // A different tag — or an empty reader — re-arms the automatic read.
+        if autoReadUID != identity?.uid { autoReadUID = nil }
     }
 
     // MARK: Read
+
+    /// Reads the tag as soon as one arrives, in Read mode, once per arrival.
+    ///
+    /// Read mode showing a tag's UID and then waiting to be asked for its contents is the wrong
+    /// model: choosing Read *is* the request. This used to be gated behind an "automatic reading"
+    /// preference that defaulted to off, which made the screen's whole purpose opt-in; that
+    /// preference is gone.
+    ///
+    /// Write mode is pointedly excluded. Nothing about presenting a tag may start a write or open
+    /// the confirmation sheet — D-006 does not bend.
+    func autoReadIfNeeded(card: CardIdentity?) async {
+        guard mode == .read else { return }
+        guard let card, card.isUsable else { return }
+        guard autoReadUID != card.uid else { return }
+        guard lastRead?.uid != card.uid else { return }
+        autoReadUID = card.uid
+        await read()
+    }
 
     func read() async {
         guard !activity.isRunning else { return }
@@ -413,6 +512,7 @@ final class TagViewModel: ObservableObject {
             }
             lastRead = result
             readUID = result.uid
+            autoReadUID = result.uid
             writeOutcome = nil
             switch result.condition {
             case .blank:
@@ -422,6 +522,7 @@ final class TagViewModel: ObservableObject {
             case .unrecognisedPayload:
                 toasts.warning("Unknown or empty tag")
             }
+            await rememberForWriting(result)
         } catch {
             lastRead = nil
             readFailure = error.localizedDescription
@@ -429,26 +530,71 @@ final class TagViewModel: ObservableObject {
         }
     }
 
-    /// Loads the tag's current contents into the write form, so "edit what is there" is one click.
-    func loadDraftFromTag() async {
-        guard let record = condition?.record else { return }
-        if let printerType = lastRead?.printerType,
-           let resolved = PrinterType(identifying: printerType),
+    /// Records a successful read as the write form's prefill, and adopts it when the form has
+    /// nothing of the user's in it.
+    ///
+    /// The condition is the whole design: a pristine form (defaults, or values loaded from an
+    /// earlier tag and untouched since) is adopted silently, so read-then-switch-to-write lands on
+    /// "write this same spool again". A form the user has edited is never overwritten — Write →
+    /// Read → Write has to come back to what they composed — and the read is offered as a button
+    /// instead.
+    private func rememberForWriting(_ result: TagReadResult) async {
+        guard let record = result.record else { return }
+        prefill = TagPrefill(uid: result.uid, record: record, printerType: result.printerType)
+        guard !draftIsEdited else { return }
+        await applyPrefill()
+    }
+
+    /// Copies ``prefill`` into the write form. The one path that loads a tag's values.
+    func applyPrefill() async {
+        guard let prefill else { return }
+        if let name = prefill.printerType,
+           let resolved = PrinterType(identifying: name),
            resolved != draft.printerType {
             await printerTypeChanged(to: resolved)
         }
-        draft.materialID = record.materialId
-        draft.color = Color(tagHex: record.rgbHex) ?? draft.color
-        draft.weight = record.knownLength ?? .kg1
-        draft.serialNumber = record.serialNumber
-        syncCascade(toMaterialID: record.materialId)
-        toasts.info("Tag contents loaded into the form")
+        draft.materialID = prefill.record.materialId
+        draft.color = Color(tagHex: prefill.record.rgbHex) ?? draft.color
+        draft.weight = prefill.record.knownLength ?? .kg1
+        draft.serialNumber = prefill.record.serialNumber
+        syncCascade(toMaterialID: prefill.record.materialId)
+        draftSourceUID = prefill.uid
+        draftBaseline = draft
+    }
+
+    /// Loads the tag's current contents into the write form and shows it.
+    ///
+    /// The button behind this sits in Read mode, so it switches modes too — otherwise it would
+    /// fill in a form the user cannot see.
+    func loadDraftFromTag() async {
+        guard let record = condition?.record, let read = lastRead else { return }
+        prefill = TagPrefill(uid: read.uid, record: record, printerType: read.printerType)
+        await applyPrefill()
+        mode = .write
+        toasts.info("Tag contents loaded into the write form")
+    }
+
+    /// Puts the form back to the app defaults and forgets that it came from a tag.
+    ///
+    /// ``prefill`` itself survives, so the banner turns from "these are tag X's values" into an
+    /// offer to load them again — clearing the form should not also erase the read.
+    func resetDraft() async {
+        draft = SpoolDraft()
+        draftSourceUID = nil
+        // Cleared so the cascade falls back to the first brand rather than keeping the one the
+        // last tag happened to use — "Reset to Defaults" has to mean it.
+        selectedVendor = ""
+        await printerTypeChanged(to: draft.printerType)
+        draftBaseline = draft
     }
 
     /// First-run catalogue load. Called once from the view's `.task`.
     func prepareCatalog() async {
         guard catalog.state == .idle else { return }
         await printerTypeChanged(to: draft.printerType)
+        // Selecting the first material of the first brand is initialisation, not the user
+        // editing the form: re-baseline so the first read is still allowed to adopt it.
+        draftBaseline = draft
     }
 
     // MARK: Write
@@ -458,6 +604,10 @@ final class TagViewModel: ObservableObject {
     /// Nothing is written here. This is the whole point of D-006: a write is never one click.
     func prepareWrite() async {
         guard !activity.isRunning else { return }
+        // ⇧⌘W and the Tag menu can fire this from Read mode; the form, the sheet's outcome and any
+        // validation complaint all live in Write mode, so show it. Only ever reached from an
+        // explicit user action — nothing automatic calls this.
+        mode = .write
         guard draft.isValid else {
             toasts.error(draft.validationIssues.joined(separator: " "))
             return

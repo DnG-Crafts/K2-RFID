@@ -113,10 +113,31 @@ struct CardIdentity: Equatable {
 ///
 /// `SCARD_SHARE_DIRECT` is unavailable on macOS (probe returned `SCARD_E_UNSUPPORTED_FEATURE`
 /// on both ACR1552 slots — DECISIONS D-005), so there is no way to hold a handle on an empty
-/// reader and wait for a card on it. Presence is therefore established the only way that works:
-/// attempt a **shared** connect and see whether it succeeds. Poll interval is 333 ms (~3/sec),
-/// which is the same order as `K2Diag`'s 300 ms wait loop and is imperceptible in the UI while
-/// costing a fraction of a millisecond of USB traffic.
+/// reader and wait for a card on it. Presence comes from `SCardGetStatusChange` with a **zero**
+/// timeout (`PCSCContext.isCardPresent(reader:)`), which reports the reader's current state
+/// without opening a card session.
+///
+/// ## Why the poll is fast
+///
+/// Sampling presence every 333 ms meant a tag tapped on the antenna and lifted again between two
+/// samples was never seen at all — the user taps, nothing happens, and the only way to make it
+/// work is to leave the tag sitting there. The sample interval is the miss window, so it is now
+/// 75 ms: a deliberate tap is caught, and the tag still has to stay in the field long enough for
+/// authentication plus three block reads (tens of milliseconds more) for the read itself to
+/// finish, which no polling rate can shorten.
+///
+/// The cost is bounded deliberately. A tick is one zero-timeout `SCardGetStatusChange` per slot —
+/// it touches no card and starts no transaction, which is exactly why a fast rate is safe here
+/// while the old connect-to-probe scheme (which churned the RF field and made stationary tags
+/// flicker) was not. The reader *list* is a separate, slower cadence — see `refreshNamesEvery` —
+/// because enumerating readers is the expensive call and hardware does not appear and disappear at
+/// 13 Hz.
+///
+/// The genuinely right answer is a **blocking** `SCardGetStatusChange`, which returns the instant
+/// the reader reports a transition and costs nothing while it waits. `PCSCContext` already has it
+/// (`waitForStateChange(reader:currentState:timeoutMs:)`, with `cancelPendingWaits()` to unblock
+/// it), but both are `internal` to K2Core and K2Core is out of scope for this change. If they are
+/// made `public`, this loop should become one blocking wait per slot on the engine queue.
 ///
 /// ## Why unplug is handled explicitly
 ///
@@ -150,8 +171,12 @@ final class ReaderMonitor: ObservableObject {
     /// Rises each time a card is newly seen. Views observe it to auto-run "read on insert".
     @Published private(set) var insertionCount: Int = 0
 
-    /// Poll interval. ~3 polls per second.
-    static let pollInterval: Duration = .milliseconds(333)
+    /// Presence poll interval, and therefore the longest a tag can be on the reader without being
+    /// noticed. ~13 polls per second.
+    static let pollInterval: Duration = .milliseconds(75)
+
+    /// Human-readable form of ``pollInterval``, for the reader inspector.
+    static let pollIntervalDescription = "about 13 times a second (every 75 ms)"
 
     private let engine = PCSCEngine()
     private var loop: Task<Void, Never>?
@@ -251,8 +276,18 @@ private final class PCSCEngine: @unchecked Sendable {
     private var knownCard: CardIdentity?
     /// Consecutive polls that saw zero readers. Drives context rebuilding.
     private var emptyPolls = 0
-    /// Rebuild the context every N empty polls (~2 s at 333 ms).
-    private let rebuildAfterEmptyPolls = 6
+    /// Rebuild the context every N empty polls (~2 s).
+    private let rebuildAfterEmptyPolls = 27
+
+    /// The reader list, refreshed on its own slower cadence.
+    ///
+    /// Presence is sampled ~13 times a second; enumerating readers that often would be pure waste,
+    /// since `k2_list_readers` is the expensive call and a USB device appearing half a second late
+    /// is imperceptible. Card *arrival* is the only thing that needs the fast path.
+    private var cachedNames: [String] = []
+    private var ticksSinceNameRefresh = Int.max
+    /// ~500 ms at a 75 ms tick.
+    private let refreshNamesEvery = 7
 
     struct CardOperation<T> {
         let value: T
@@ -274,6 +309,8 @@ private final class PCSCEngine: @unchecked Sendable {
                 self.contextFailure = nil
                 self.knownCard = nil
                 self.emptyPolls = 0
+                self.cachedNames = []
+                self.ticksSinceNameRefresh = .max
                 continuation.resume()
             }
         }
@@ -307,12 +344,27 @@ private final class PCSCEngine: @unchecked Sendable {
         }
     }
 
+    /// The reader list, re-enumerated at most every ``refreshNamesEvery`` ticks.
+    ///
+    /// Also refreshed immediately whenever the cache is empty *and* it is time to look again, so
+    /// plugging a reader in still recovers on its own without paying for an enumeration on every
+    /// presence sample.
+    private func readerNames(_ context: PCSCContext) -> [String] {
+        if ticksSinceNameRefresh >= refreshNamesEvery {
+            cachedNames = (try? context.readerNames()) ?? []
+            ticksSinceNameRefresh = 0
+        } else {
+            ticksSinceNameRefresh += 1
+        }
+        return cachedNames
+    }
+
     private func pollSync() -> ReaderState {
         guard let context = ensureContext() else {
             return .subsystemUnavailable(contextFailure ?? "PC/SC is unavailable.")
         }
 
-        let names = (try? context.readerNames()) ?? []
+        let names = readerNames(context)
 
         guard !names.isEmpty else {
             knownCard = nil
@@ -328,11 +380,11 @@ private final class PCSCEngine: @unchecked Sendable {
         emptyPolls = 0
 
         // Presence comes from SCardGetStatusChange, which reads the reader's state without
-        // opening a card session. The previous implementation proved presence by connecting and
-        // disconnecting on every poll; at 3 Hz that churns the contactless field enough that the
-        // reader intermittently drops a tag that is sitting perfectly still, so the UI flickered
-        // between "tag present" and "no tag". We now only open a session when there is something
-        // new to identify.
+        // opening a card session. An older implementation proved presence by connecting and
+        // disconnecting on every poll; even at 3 Hz that churned the contactless field enough that
+        // the reader intermittently dropped a tag sitting perfectly still, so the UI flickered
+        // between "tag present" and "no tag". Only asking for the state is what makes a 13 Hz
+        // sample safe; a session is still opened only when there is something new to identify.
         let occupied = names.filter { context.isCardPresent(reader: $0) }
 
         guard !occupied.isEmpty else {
@@ -373,7 +425,11 @@ private final class PCSCEngine: @unchecked Sendable {
         guard let context = ensureContext() else {
             throw PCSCError.unsupported(contextFailure ?? "PC/SC is unavailable")
         }
+        // A card operation always enumerates for real rather than trusting the presence cache;
+        // the result then re-primes that cache.
         let names = (try? context.readerNames()) ?? []
+        cachedNames = names
+        ticksSinceNameRefresh = 0
         guard !names.isEmpty else {
             knownCard = nil
             throw PCSCError.noReader

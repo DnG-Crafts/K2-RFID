@@ -32,19 +32,25 @@ struct SettingsPane: View {
 
     private var general: some View {
         Form {
+            // The Windows `AutoRead`/`AutoWrite` pair used to be a three-state picker here. Both
+            // are gone (see `AppSettings`): reading is unconditional, writing is never automatic.
+            // What is left is a statement of the behaviour, because it is worth knowing and there
+            // is nothing to decide.
             Section {
-                // The Windows pair of mutually exclusive switches is one three-state choice.
-                Picker("When a tag is placed on the reader:", selection: $settings.autoAction) {
-                    ForEach(AppSettings.AutoAction.allCases) { action in
-                        Text(action.label).tag(action)
-                    }
-                }
-                .pickerStyle(.inline)
-                Text(settings.autoAction.help)
+                Label("A tag is read as soon as it is placed on the reader, whenever the Tag "
+                      + "screen is in Read mode.",
+                      systemImage: "tray.and.arrow.down")
                     .font(.callout)
-                    .foregroundStyle(Theme.secondaryLabel)
+                Label("Writing is never automatic. Values are composed in Write mode and every "
+                      + "write is confirmed against a before/after diff first.",
+                      systemImage: "hand.raised")
+                    .font(.callout)
             } header: {
                 Text("Automatic Actions")
+            } footer: {
+                Text("Presenting a tag can never change it.")
+                    .font(.callout)
+                    .foregroundStyle(Theme.secondaryLabel)
             }
         }
         .formStyle(.grouped)
@@ -98,7 +104,7 @@ struct SettingsPane: View {
                 } else if let name = monitor.state.deviceNames.first {
                     LabeledContent("Reader") { Text(name).font(Theme.monoSmall) }
                 }
-                LabeledContent("Poll interval") { Text("3 times per second") }
+                LabeledContent("Poll interval") { Text(ReaderMonitor.pollIntervalDescription) }
             } header: {
                 Text("Smart Card Reader")
             } footer: {

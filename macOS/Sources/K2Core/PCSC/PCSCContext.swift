@@ -99,22 +99,26 @@ public final class PCSCContext {
     }
 
     /// Blocks until the card state on `reader` changes, or the timeout elapses.
-    /// Returns the new raw state mask. Used by `ReaderMonitor`.
-    func waitForStateChange(reader: String, currentState: UInt32, timeoutMs: UInt32) -> (rv: Int32, newState: UInt32) {
+    ///
+    /// Public so a UI-layer monitor can wait on a reader event instead of sampling on a timer:
+    /// a blocking wait reports an arrival the moment the reader sees it, which is what makes a
+    /// brief tap register. Call from a background thread, and use `cancelPendingWaits()` to
+    /// unblock it during shutdown or when the reader list changes.
+    public func waitForStateChange(reader: String, currentState: UInt32, timeoutMs: UInt32) -> (rv: Int32, newState: UInt32) {
         var newState: UInt32 = 0
         let rv = k2_status_change(handle, reader, currentState, &newState, timeoutMs)
         return (rv, newState)
     }
 
     /// Unblocks a pending `waitForStateChange` from another thread.
-    func cancelPendingWaits() { _ = k2_cancel(handle) }
+    public func cancelPendingWaits() { _ = k2_cancel(handle) }
 
     // Raw state masks, re-exported from the C side so Swift never hardcodes them.
-    static let stateUnaware = k2_state_unaware()
-    static let stateChanged = k2_state_changed()
-    static let statePresent = k2_state_present()
-    static let stateEmpty = k2_state_empty()
-    static let infinite = k2_infinite()
+    public static let stateUnaware = k2_state_unaware()
+    public static let stateChanged = k2_state_changed()
+    public static let statePresent = k2_state_present()
+    public static let stateEmpty = k2_state_empty()
+    public static let infinite = k2_infinite()
 }
 
 /// A connected card. Disconnects on deinit.
