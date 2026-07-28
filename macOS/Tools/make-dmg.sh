@@ -19,7 +19,10 @@ REPO_ROOT="$(cd "${PACKAGE_DIR}/.." && pwd)"
 
 APP_NAME="K2RFID"
 VOLUME_NAME="K2 RFID"
-OUTPUT_DIR="${PACKAGE_DIR}/.build/dmg"
+# Release artifacts go in a VISIBLE directory, not under .build/. `.build` is SwiftPM's own
+# scratch space: it is hidden, and `swift package clean` deletes it — neither is what you want
+# for the thing you are about to hand to someone.
+OUTPUT_DIR="${PACKAGE_DIR}/dist"
 CONFIGURATION="release"
 
 while [[ $# -gt 0 ]]; do

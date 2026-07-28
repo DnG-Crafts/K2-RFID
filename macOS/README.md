@@ -74,7 +74,7 @@ cd macOS
 swift build              # build
 swift run K2Tests        # 352 tests, no reader needed
 Tools/make-app.sh        # assemble K2RFID.app
-Tools/make-dmg.sh        # build the distributable disk image
+Tools/make-dmg.sh        # build the disk image into macOS/dist/
 ```
 
 ### Diagnostics
