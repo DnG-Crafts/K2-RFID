@@ -232,7 +232,13 @@ public final class ColorTable: @unchecked Sendable {
     // MARK: - Loading
 
     private static let bundled: Result<ColorTable, Error> = Result {
-        try ColorTable(bundle: .module)
+        // Deliberately NOT `Bundle.module`: it traps when the bundle is missing, making
+        // `ColorTableError.resourceMissing` unreachable, and it falls back to an absolute build
+        // path baked in at compile time. See K2CoreResources.
+        guard let bundle = K2CoreResources.bundle else {
+            throw ColorTableError.resourceMissing(name: K2CoreResources.searchedDescription)
+        }
+        return try ColorTable(bundle: bundle)
     }
 
     /// The process-wide table, parsed once. Throws the original load error on every call.
@@ -240,8 +246,8 @@ public final class ColorTable: @unchecked Sendable {
         try bundled.get()
     }
 
-    /// The bundle the generated resource ships in.
-    public static var resourceBundle: Bundle { .module }
+    /// The bundle the generated resource ships in, or nil if it is absent.
+    public static var resourceBundle: Bundle? { K2CoreResources.bundle }
 
     /// Location of the generated resource inside `bundle`. Exposed so callers (and tests) can
     /// read the raw blob without going through a full parse.
@@ -254,7 +260,10 @@ public final class ColorTable: @unchecked Sendable {
 
     /// Location of the generated resource in the K2Core bundle.
     public static func resourceURL() throws -> URL {
-        try resourceURL(in: resourceBundle)
+        guard let bundle = resourceBundle else {
+            throw ColorTableError.resourceMissing(name: K2CoreResources.searchedDescription)
+        }
+        return try resourceURL(in: bundle)
     }
 
     /// Loads the generated resource from `bundle`.

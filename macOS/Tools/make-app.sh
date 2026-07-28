@@ -94,25 +94,21 @@ shopt -u nullglob
 # for this workstream, so they are dropped into the same bundle `Bundle.module` resolves to.
 # See the TODO on `BundledMaterialSeed.seedURL`.
 K2CORE_BUNDLE="${CONTENTS}/Resources/${APP_NAME}_K2Core.bundle"
-if [[ -d "${K2CORE_BUNDLE}" ]]; then
-    seeded=0
-    for family in k1 k2 hi; do
-        if [[ -f "${REPO_ROOT}/db/${family}.json" ]]; then
-            cp "${REPO_ROOT}/db/${family}.json" "${K2CORE_BUNDLE}/"
-            seeded=$((seeded + 1))
-        fi
-    done
-    echo "    material seeds: ${seeded} of 3"
-    # Hard-fail. A bundle missing its seeds is a dead end on first run: BundledMaterialSeed's
-    # fallback resolves a build-machine #filePath that does not exist on the user's Mac, so the
-    # catalogue is simply empty with no way to populate it. Shipping that silently is worse than
-    # not shipping.
-    if [[ "${seeded}" -ne 3 ]]; then
-        echo "make-app.sh: only ${seeded} of 3 material seeds were copied; refusing to ship an app that cannot seed its catalogue" >&2
-        exit 1
-    fi
-else
+# db/{k1,k2,hi}.json are declared resources of the K2Core target, so SwiftPM builds them into the
+# resource bundle and the copy that used to happen here is gone. That copy was what let the
+# source-tree seed fallback look harmless: without it the app had no seeds at all unless packaged,
+# so a plain `swift run` silently read them out of the repository.
+if [[ ! -d "${K2CORE_BUNDLE}" ]]; then
     echo "make-app.sh: no K2Core resource bundle at ${K2CORE_BUNDLE}; the app would ship with no colour table and no material seeds" >&2
+    exit 1
+fi
+seeded=0
+for family in k1 k2 hi; do
+    [[ -f "${K2CORE_BUNDLE}/${family}.json" ]] && seeded=$((seeded + 1))
+done
+echo "    material seeds: ${seeded} of 3 (from the package resource bundle)"
+if [[ "${seeded}" -ne 3 ]]; then
+    echo "make-app.sh: only ${seeded} of 3 material seeds are in the resource bundle; refusing to ship an app that cannot seed its catalogue" >&2
     exit 1
 fi
 
@@ -241,6 +237,19 @@ for required in "Contents/MacOS/${APP_NAME}" "Contents/Info.plist" "Contents/Pkg
         exit 1
     fi
 done
+# A shipped binary must not contain an absolute path into anyone's home directory. SwiftPM's
+# generated Bundle.module accessor bakes in the build directory as a fallback, and #filePath does
+# the same; on the build machine those paths exist, so the app loads resources out of the source
+# tree and appears to work while being broken on every other Mac. K2Core resolves resources through
+# K2CoreResources instead — this check is what stops that regressing.
+leaked="$(strings "${CONTENTS}/MacOS/${APP_NAME}" 2>/dev/null | grep -c "^/Users/" || true)"
+if [[ "${leaked}" -gt 0 ]]; then
+    echo "make-app.sh: the binary contains ${leaked} absolute /Users path(s) — it would read resources from a developer's machine:" >&2
+    strings "${CONTENTS}/MacOS/${APP_NAME}" 2>/dev/null | grep "^/Users/" | head -5 | sed 's/^/    /' >&2
+    exit 1
+fi
+echo "    no developer paths in the binary"
+
 plutil -lint "${CONTENTS}/Info.plist" | sed 's/^/    /'
 
 echo

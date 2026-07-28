@@ -291,24 +291,16 @@ public struct BundledMaterialSeed: MaterialSeedProviding {
 
     /// Bundle first, then the repository's `db/` directory.
     ///
-    /// The repo fallback exists because copying `db/*.json` into `Sources/K2Core/Resources/`
-    /// requires touching the package manifest's resource list, which is outside this task's scope.
-    /// It resolves relative to this source file, so it only ever hits in a source checkout — in a
-    /// shipped .app the path does not exist and the bundle lookup is the only live path.
-    /// TODO: add `db/*.json` to `Sources/K2Core/Resources/` and delete the fallback.
+    /// Seeds ship inside the app's resource bundle; `make-app.sh` copies `db/*.json` into it and
+    /// refuses to build a bundle that is missing them.
+    ///
+    /// There is deliberately NO source-tree fallback. An earlier version resolved `#filePath` to
+    /// find `db/` in the repository, which baked the developer's absolute source path into every
+    /// shipped binary. On the build machine that path exists, so the app silently read resources
+    /// out of the source tree and looked healthy; anywhere else it was simply absent. A shipped
+    /// app must resolve resources only from its own bundle.
     static func seedURL(for printerType: PrinterType) -> URL? {
-        let name = printerType.rawValue
-        if let bundled = Bundle.module.url(forResource: name, withExtension: "json") {
-            return bundled
-        }
-        let repoRoot = URL(fileURLWithPath: #filePath)      // …/macOS/Sources/K2Core/Material/MaterialDatabase.swift
-            .deletingLastPathComponent()                    // …/Material
-            .deletingLastPathComponent()                    // …/K2Core
-            .deletingLastPathComponent()                    // …/Sources
-            .deletingLastPathComponent()                    // …/macOS
-            .deletingLastPathComponent()                    // repo root
-        let candidate = repoRoot.appendingPathComponent("db/\(name).json")
-        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+        K2CoreResources.url(forResource: printerType.rawValue, withExtension: "json")
     }
 }
 
