@@ -237,6 +237,7 @@ private struct ReaderStatusBar: View {
 private struct ActionBar: View {
     @ObservedObject var monitor: ReaderMonitor
     @ObservedObject var model: TagViewModel
+    @State private var tagAction: TagAction = .read
 
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
@@ -252,18 +253,38 @@ private struct ActionBar: View {
 
             Spacer(minLength: 0)
 
-            Button("Read Tag") { Task { await model.read() } }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(!model.canRead)
-                .help(model.canRead
-                      ? "Read the spool record from the tag (⌘R)"
-                      : "Place a supported tag on the reader first")
+            // One sliding switch instead of two buttons. Sliding to Write opens the confirmation
+            // sheet; it never commits bytes on its own (DECISIONS D-006).
+            TagActionSwitch(selection: $tagAction,
+                            canRead: model.canRead,
+                            canWrite: model.canWrite) { action in
+                switch action {
+                case .read: Task { await model.read() }
+                case .write: Task { await model.prepareWrite() }
+                }
+            }
 
-            Button("Write Tag…") { Task { await model.prepareWrite() } }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut("w", modifiers: [.command, .shift])
-                .disabled(!model.canWrite)
-                .help(writeHelp)
+            // The keyboard shortcuts stay, hosted on hidden buttons so ⌘R / ⇧⌘W keep working
+            // and stay discoverable in the Tag menu.
+            Button("Read Tag") {
+                tagAction = .read
+                Task { await model.read() }
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(!model.canRead)
+            .hidden()
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+
+            Button("Write Tag…") {
+                tagAction = .write
+                Task { await model.prepareWrite() }
+            }
+            .keyboardShortcut("w", modifiers: [.command, .shift])
+            .disabled(!model.canWrite)
+            .hidden()
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
         }
         .padding(.horizontal, Theme.Spacing.xl)
         .padding(.vertical, Theme.Spacing.m)

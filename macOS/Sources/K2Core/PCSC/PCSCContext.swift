@@ -72,18 +72,30 @@ public final class PCSCContext {
         return CardSession(handle: card, protocolID: proto, readerName: reader)
     }
 
+    /// True if the named reader currently has a card on it.
+    ///
+    /// Uses `SCardGetStatusChange` with a zero timeout, which reports the current state without
+    /// opening a card session. That distinction matters: proving presence by connecting and
+    /// disconnecting several times a second churns the contactless field enough that the reader
+    /// intermittently drops the card, so a tag sitting still on the antenna flickers in and out
+    /// of view. Asking the reader for its state instead touches nothing.
+    public func isCardPresent(reader: String) -> Bool {
+        let (rv, state) = waitForStateChange(reader: reader,
+                                             currentState: Self.stateUnaware,
+                                             timeoutMs: 0)
+        guard rv == 0 else { return false }
+        return (state & Self.statePresent) != 0
+    }
+
+    /// Names of every attached reader that currently has a card on it.
+    public func readersWithCard() -> [String] {
+        guard let names = try? readerNames() else { return [] }
+        return names.filter { isCardPresent(reader: $0) }
+    }
+
     /// True if any attached reader currently has a card on it.
     public func isCardPresent() -> Bool {
-        guard let names = try? readerNames() else { return false }
-        for name in names {
-            var card: UnsafeMutableRawPointer?
-            var proto: UInt32 = 0
-            if k2_connect(handle, name, 0, &card, &proto) == 0 {
-                _ = k2_disconnect(card)
-                return true
-            }
-        }
-        return false
+        !readersWithCard().isEmpty
     }
 
     /// Blocks until the card state on `reader` changes, or the timeout elapses.

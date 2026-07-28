@@ -327,20 +327,28 @@ private final class PCSCEngine: @unchecked Sendable {
         }
         emptyPolls = 0
 
-        // Fast path: a card we already identified is still on a reader that is still attached.
-        // Connect-and-drop is enough to prove presence and skips the ATR/UID APDUs.
-        if let known = knownCard, names.contains(known.readerName) {
-            if let session = try? context.connect(reader: known.readerName) {
-                session.disconnect()
-                return .cardPresent(known)
-            }
+        // Presence comes from SCardGetStatusChange, which reads the reader's state without
+        // opening a card session. The previous implementation proved presence by connecting and
+        // disconnecting on every poll; at 3 Hz that churns the contactless field enough that the
+        // reader intermittently drops a tag that is sitting perfectly still, so the UI flickered
+        // between "tag present" and "no tag". We now only open a session when there is something
+        // new to identify.
+        let occupied = names.filter { context.isCardPresent(reader: $0) }
+
+        guard !occupied.isEmpty else {
             knownCard = nil
-        } else {
-            knownCard = nil
+            return .idle(devices: ReaderNaming.devices(from: names), note: nil)
         }
 
+        // Fast path: the same tag is still on the same reader, so skip the ATR/UID APDUs
+        // and, importantly, do not touch the card at all.
+        if let known = knownCard, occupied.contains(known.readerName) {
+            return .cardPresent(known)
+        }
+        knownCard = nil
+
         var note: String?
-        for name in names {
+        for name in occupied {
             do {
                 let session = try context.connect(reader: name)
                 let identity = probe(session, readerName: name)
@@ -348,8 +356,8 @@ private final class PCSCEngine: @unchecked Sendable {
                 knownCard = identity
                 return .cardPresent(identity)
             } catch let error as PCSCError {
-                // "No card" is the expected outcome for an empty reader and is not worth
-                // reporting. Anything else (a sharing violation, an unavailable reader) is.
+                // A card is present but we could not open it — a sharing violation, or it was
+                // lifted between the state check and the connect. Worth surfacing; not fatal.
                 if error != .noCard { note = error.localizedDescription }
             } catch {
                 note = error.localizedDescription
