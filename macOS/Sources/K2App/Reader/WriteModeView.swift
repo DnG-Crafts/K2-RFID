@@ -305,11 +305,6 @@ private struct WriteFormCard: View {
                         }
                     }
 
-                    // 5 — colour. `ColorPicker` replaces the Win32 `ColorDialog`; the sRGB
-                    // conversion that keeps the encoded hex faithful lives in `Color.rgb8`.
-                    ColorPicker("Colour", selection: $model.draft.color, supportsOpacity: false)
-                        .help("Opens the standard macOS colour panel")
-
                     TextField("Serial number", text: $model.draft.serialNumber)
                         .textFieldStyle(.roundedBorder)
                         .font(Theme.mono)
@@ -322,6 +317,19 @@ private struct WriteFormCard: View {
                 // ceiling is set above the tallest arrangement: too much whitespace is a far
                 // better failure than a clipped control.
                 .frame(maxHeight: 460)
+
+                // 5 — colour. Lives outside the `Form` rather than in it: it is several rows of
+                // swatches tall, and the `Form` is already capped at a height chosen for
+                // single-line rows (see above) inside a `ScrollView` that gives it no intrinsic
+                // height to grow into. `Other…` inside it is the same `ColorPicker` that used to
+                // be the whole control, so the Win32 `ColorDialog` behaviour
+                // (`MainForm.cs:698-712`) is still one click away — and `Color.rgb8` still does
+                // the sRGB conversion that keeps the encoded hex faithful.
+                FilamentColorControl(color: $model.draft.color,
+                                     catalogue: catalogueSwatch,
+                                     recents: recentSwatches)
+
+                Divider()
 
                 HStack(spacing: Theme.Spacing.s) {
                     ColorSwatch(color: model.draft.color, hex: model.draft.colorHex)
@@ -360,6 +368,20 @@ private struct WriteFormCard: View {
             }
         }
         .disabled(!enabled)
+    }
+
+    // MARK: Colour palette sources
+
+    /// The selected filament's own colour, when the database carries something that is not the
+    /// `#ffffff`/`#000000` placeholder every shipped record holds. Correct precedence, and in
+    /// practice it will almost never fire — see ``PaletteSwatch/catalogue(for:)``.
+    private var catalogueSwatch: PaletteSwatch? {
+        PaletteSwatch.catalogue(for: catalog.filament(id: model.draft.materialID))
+    }
+
+    /// What this user has actually read or written, most recent first.
+    private var recentSwatches: [PaletteSwatch] {
+        model.recentColors.map { PaletteSwatch(hex: $0, source: .recent) }
     }
 
     // MARK: Cascade bindings

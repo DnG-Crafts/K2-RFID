@@ -86,7 +86,9 @@ struct TagView: View {
         case .starting: return "Starting…"
         case .subsystemUnavailable: return "PC/SC unavailable"
         case .noReader: return "No reader"
-        case let .idle(devices, _): return devices.first ?? "Reader ready"
+        case let .idle(devices, _):
+            if let retained = model.retainedRead { return "Last read \(retained.uid.hexStringSpaced)" }
+            return devices.first ?? "Reader ready"
         case let .cardPresent(identity): return identity.uidSpaced
         }
     }
@@ -146,20 +148,29 @@ struct TagView: View {
             }
 
         case let .idle(devices, note):
-            CenteredMessage {
-                ContentUnavailableView {
-                    Label("Place a Tag on the Reader", systemImage: "dot.radiowaves.left.and.right")
-                } description: {
-                    VStack(spacing: Theme.Spacing.s) {
-                        // Device names, never a PC/SC slot count: one ACR1552 publishes two slots
-                        // and calling that "2 readers" is a lie about the user's hardware.
-                        Text(devices.isEmpty
-                             ? "The reader is ready."
-                             : "\(ListFormatter.localizedString(byJoining: devices)) is ready.")
-                        if let note {
-                            Text(note)
-                                .font(.callout)
-                                .foregroundStyle(Theme.warning)
+            // The tag has gone, but what was read off it has not. Lifting a tag used to wipe the
+            // screen back to the empty state mid-read-through; the record now stays, clearly
+            // labelled as a memory rather than as the tag in hand.
+            if let retained = model.retainedRead {
+                retainedBody(retained, note: note)
+            } else {
+                CenteredMessage {
+                    ContentUnavailableView {
+                        Label("Place a Tag on the Reader",
+                              systemImage: "dot.radiowaves.left.and.right")
+                    } description: {
+                        VStack(spacing: Theme.Spacing.s) {
+                            // Device names, never a PC/SC slot count: one ACR1552 publishes two
+                            // slots and calling that "2 readers" is a lie about the user's
+                            // hardware.
+                            Text(devices.isEmpty
+                                 ? "The reader is ready."
+                                 : "\(ListFormatter.localizedString(byJoining: devices)) is ready.")
+                            if let note {
+                                Text(note)
+                                    .font(.callout)
+                                    .foregroundStyle(Theme.warning)
+                            }
                         }
                     }
                 }
@@ -182,6 +193,30 @@ struct TagView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.l) {
                 TagIdentityCard(identity: identity, model: model, settings: settings)
                 TagContentsCard(model: model)
+            }
+            .padding(Theme.Spacing.xl)
+            .frame(maxWidth: 720, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// The same record, after its tag has been lifted.
+    ///
+    /// Deliberately the *same* two-card layout as ``tagBody(_:)`` — this is not a lesser view of a
+    /// lesser thing, it is the read the user just took. Only the top card changes: it names itself
+    /// the last tag read, carries that tag's UID, and offers the way out.
+    @ViewBuilder
+    private func retainedBody(_ retained: TagReadResult, note: String?) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.l) {
+                RetainedTagCard(read: retained, model: model, settings: settings)
+                TagContentsCard(model: model)
+                if let note {
+                    Label(note, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(Theme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(Theme.Spacing.xl)
             .frame(maxWidth: 720, alignment: .leading)
@@ -248,6 +283,12 @@ private struct ReaderStatusBar: View {
         case .noReader:
             return StatusPill(symbol: "cable.connector.slash", text: "No reader", tone: .bad)
         case .idle:
+            // Two different "no tag" states, and conflating them is what made lifting a tag feel
+            // like the app had forgotten. Neutral rather than a warning tone on purpose: the tag
+            // being off the reader is normal, and the word says so.
+            if model.retainedRead != nil {
+                return StatusPill(symbol: "tag.slash", text: "Tag removed", tone: .neutral)
+            }
             return StatusPill(symbol: "dot.radiowaves.left.and.right",
                               text: "Ready — no tag", tone: .neutral)
         case let .cardPresent(identity):
@@ -312,7 +353,9 @@ private struct ActionBar: View {
     private var primaryAction: some View {
         switch model.mode {
         case .read:
-            Button(model.lastRead == nil ? "Read Tag" : "Read Again") {
+            // Keyed on the *live* read: with a retained record on screen and no tag on the
+            // reader, "Read Again" would be offering something that cannot happen.
+            Button(model.lastReadIsLive ? "Read Again" : "Read Tag") {
                 Task { await model.read() }
             }
             .buttonStyle(.borderedProminent)
@@ -377,9 +420,12 @@ private struct ActionBar: View {
         case .noReader:
             return "Connect a reader, then place a tag on it."
         case .idle:
-            return model.mode == .read
+            guard model.mode == .read else { return "Place a tag on the reader to write" }
+            // The record on screen is a memory; saying so here is what stops the disabled Read
+            // button from looking like a bug.
+            return model.retainedRead == nil
                 ? "Place a tag on the reader to read"
-                : "Place a tag on the reader to write"
+                : "Tag removed — put it back on the reader to read it again"
         case let .cardPresent(identity):
             guard identity.isUsable else { return "This tag is not supported." }
             if model.mode == .write, let issue = model.draft.validationIssues.first { return issue }
@@ -432,6 +478,68 @@ private struct TagIdentityCard: View {
             }
         } else {
             StatusPill(symbol: "questionmark.circle", text: "Not read", tone: .neutral)
+        }
+    }
+}
+
+/// The identity card for a tag that has been lifted off the reader.
+///
+/// It is the twin of ``TagIdentityCard`` and shows the same facts, with three differences that
+/// exist so the state can never be mistaken for a tag that is still present: the title says which
+/// tag it is talking about, a sentence states in words that the tag is gone and what that costs,
+/// and there is a way out.
+private struct RetainedTagCard: View {
+    let read: TagReadResult
+    @ObservedObject var model: TagViewModel
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        Card("Last Tag Read", symbol: "clock.arrow.circlepath", accessory: AnyView(pill)) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                Label("Tag \(read.uid.hexStringSpaced) is no longer on the reader. Everything "
+                      + "below is what was read from it, kept until you clear it or read "
+                      + "another tag.",
+                      systemImage: "tag.slash")
+                    .font(.callout)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ValueRow(label: "Tag ID", value: read.uid.hexStringSpaced)
+                if settings.showKeyMaterial {
+                    ValueRow(label: "Sector 1 key",
+                             value: read.sector1Key.description,
+                             annotation: "key \(read.sector1KeyType.description)")
+                    ValueRow(label: "Derived key", value: read.derivedKey.description)
+                }
+
+                Divider()
+
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.m) {
+                    Text("Reading and writing need the tag back on the reader.")
+                        .font(.callout)
+                        .foregroundStyle(Theme.tertiaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: Theme.Spacing.s)
+                    Button("Clear") { model.clearRetainedRead() }
+                        .keyboardShortcut(.delete, modifiers: .command)
+                        .help("Forgets this record and goes back to waiting for a tag (⌘⌫). "
+                              + "The write form keeps its values.")
+                        .accessibilityHint("Clears the last tag read from this screen")
+                }
+            }
+        }
+    }
+
+    /// The same lock state ``TagIdentityCard`` shows — it is a property of the record, not of the
+    /// tag being in the field.
+    @ViewBuilder
+    private var pill: some View {
+        if read.isProgrammed {
+            StatusPill(symbol: "lock.fill", text: "Keyed", tone: .caution)
+                .help("Sector 1 carried the UID-derived key: this tag has been programmed.")
+        } else {
+            StatusPill(symbol: "lock.open.fill", text: "Factory key", tone: .neutral)
+                .help("Sector 1 still opened with the factory key FFFFFFFFFFFF.")
         }
     }
 }

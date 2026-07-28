@@ -123,7 +123,26 @@ public final class MockTransport: APDUTransport {
             guard authenticatedSector == MifareClassicCard.sector(ofBlock: block) else { return fail(0x69, 0x82) }
             // Block 0 is physically read-only.
             guard block != 0 else { return fail(0x69, 0x86) }
-            blocks[block] = Array(apdu[5..<21])
+            let payload = Array(apdu[5..<21])
+            blocks[block] = payload
+
+            // Writing a trailer re-keys the sector, exactly as a real card does: bytes 0..5 become
+            // key A and bytes 10..15 key B, effective immediately. Without this the mock kept its
+            // original keys, so a test could "successfully" program a tag and then read it back
+            // with a key the real card would have rejected — which is precisely the class of bug
+            // that reached hardware.
+            if MifareClassicCard.isTrailer(block: block) {
+                let trailerSector = MifareClassicCard.sector(ofBlock: block)
+                if let keyA = MifareKey(bytes: Array(payload[0..<6])) {
+                    sectorKeys[trailerSector].keyA = keyA
+                }
+                if let keyB = MifareKey(bytes: Array(payload[10..<16])) {
+                    sectorKeys[trailerSector].keyB = keyB
+                }
+                // A real card also drops authentication when the sector is re-keyed.
+                authenticatedSector = nil
+                loadedKey = nil
+            }
             return ok()
 
         default:

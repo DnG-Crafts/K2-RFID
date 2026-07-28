@@ -306,7 +306,17 @@ final class TagViewModel: ObservableObject {
     @Published var mode: TagMode = .read
 
     @Published private(set) var activity: Activity = .idle
-    /// The last successful read of the tag currently in hand.
+
+    /// The last tag this app successfully read, **kept after that tag leaves the reader**.
+    ///
+    /// It used to be cleared the moment the tag was lifted, which threw away the thing the user
+    /// had just gone to the trouble of reading: the screen snapped back to "Place a Tag on the
+    /// Reader" while they were still looking at it. It now survives removal, and Read mode keeps
+    /// rendering it, labelled as the last tag read (``retainedRead``).
+    ///
+    /// It is still replaced — not accumulated — the moment a *different* tag arrives, so nothing
+    /// on screen ever describes a tag other than the one in hand while a tag is in hand. Use
+    /// ``lastReadIsLive`` to tell the two apart.
     @Published private(set) var lastRead: TagReadResult?
     /// Why the last read failed. Distinct from "no tag" — this means a tag was there and would
     /// not open.
@@ -348,6 +358,20 @@ final class TagViewModel: ObservableObject {
         return draftSourceUID == prefill.uid && !draftIsEdited
     }
 
+    // MARK: Recently used colours
+
+    /// Colours this user has actually written to a tag or read off one, most recent first,
+    /// de-duplicated and capped at ``recentColorLimit``. Persisted, so the palette is still
+    /// useful on the next launch.
+    ///
+    /// This exists because there is no filament palette to read out of the material database. All
+    /// 98 records in the shipped database carry exactly one `base.colors` entry and it is always
+    /// `#ffffff` or `#000000` — a placeholder, which is why the Windows app never reads the field.
+    /// The palette that is genuinely useful is therefore the one the user's own use builds up.
+    @Published private(set) var recentColors: [String] = []
+
+    static let recentColorLimit = 8
+
     // MARK: Material cascade
 
     /// The catalogue behind the brand → material pickers.
@@ -379,15 +403,37 @@ final class TagViewModel: ObservableObject {
 
     private unowned let monitor: ReaderMonitor
     private let toasts: ToastCenter
+    private let defaults: UserDefaults
 
-    init(monitor: ReaderMonitor, toasts: ToastCenter) {
+    /// Preference keys owned by this screen. Prefixed like ``AppSettings/Keys`` so they never
+    /// collide with the Windows registry values.
+    enum StorageKeys {
+        static let recentColors = "K2RecentTagColors"
+    }
+
+    init(monitor: ReaderMonitor, toasts: ToastCenter, defaults: UserDefaults = .standard) {
         self.monitor = monitor
         self.toasts = toasts
+        self.defaults = defaults
+        self.recentColors = Self.sanitisedColors(defaults.stringArray(forKey: StorageKeys.recentColors) ?? [])
     }
 
     // MARK: Derived state
 
     var condition: TagCondition? { lastRead?.condition }
+
+    /// True when ``lastRead`` describes the tag that is on the reader right now.
+    ///
+    /// The distinction the retained record depends on: everything that claims to describe the tag
+    /// in hand has to check this, and everything that is a memory of a tag must not.
+    var lastReadIsLive: Bool {
+        guard let lastRead else { return false }
+        return monitor.state.card?.uid == lastRead.uid
+    }
+
+    /// The last read, when its tag is no longer on the reader — i.e. the record Read mode keeps
+    /// showing instead of falling back to its empty state. Nil while the tag is still present.
+    var retainedRead: TagReadResult? { lastReadIsLive ? nil : lastRead }
 
     var canRead: Bool {
         monitor.state.card?.isUsable == true && !activity.isRunning
@@ -464,19 +510,45 @@ final class TagViewModel: ObservableObject {
 
     // MARK: Card lifecycle
 
-    /// Clears everything derived from the tag in hand. Called when the card leaves or is swapped.
+    /// Reacts to the tag on the reader arriving, leaving or being swapped.
     ///
-    /// ``prefill``, ``draft`` and ``mode`` deliberately survive: they are the user's composition
-    /// and their memory of the last tag, neither of which the hardware owns.
+    /// ``prefill``, ``draft`` and ``mode`` deliberately survive all of it: they are the user's
+    /// composition and their memory of the last tag, neither of which the hardware owns. As of the
+    /// retained-record change, ``lastRead`` survives *removal* for the same reason — what was on
+    /// the tag is knowledge, and lifting the tag does not unlearn it. It is still dropped when a
+    /// **different** tag arrives, because then it would be a caption under the wrong photograph.
     func cardChanged(to identity: CardIdentity?) {
         guard identity?.uid != readUID else { return }
+        readUID = identity?.uid
+        pendingPlan = nil
+        // A different tag — or an empty reader — re-arms the automatic read.
+        if autoReadUID != identity?.uid { autoReadUID = nil }
+
+        guard let identity else {
+            // The tag was lifted. The decoded record stays on screen; only the state that
+            // describes a live attempt against a tag that is no longer there goes.
+            readFailure = nil
+            writeOutcome = nil
+            return
+        }
+        // Putting the *same* tag back returns to the live state with nothing reloaded: the record
+        // on screen is already this tag's, and `autoReadIfNeeded` will not read it again.
+        guard identity.uid != lastRead?.uid else { return }
         lastRead = nil
         readFailure = nil
         writeOutcome = nil
-        pendingPlan = nil
-        readUID = identity?.uid
-        // A different tag — or an empty reader — re-arms the automatic read.
-        if autoReadUID != identity?.uid { autoReadUID = nil }
+    }
+
+    /// Forgets the retained record, putting Read mode back to "Place a Tag on the Reader".
+    ///
+    /// ``prefill`` and ``draft`` are deliberately untouched, the mirror of ``resetDraft()``:
+    /// emptying one of the two screens must never quietly destroy the other's work. The write
+    /// form keeps its values and keeps saying where they came from.
+    func clearRetainedRead() {
+        lastRead = nil
+        readFailure = nil
+        // Whatever is put on the reader next — including this same tag — is read from scratch.
+        autoReadUID = nil
     }
 
     // MARK: Read
@@ -522,6 +594,7 @@ final class TagViewModel: ObservableObject {
             case .unrecognisedPayload:
                 toasts.warning("Unknown or empty tag")
             }
+            if let record = result.record { rememberColor(record.rgbHex) }
             await rememberForWriting(result)
         } catch {
             lastRead = nil
@@ -658,6 +731,7 @@ final class TagViewModel: ObservableObject {
                 return WriteSummary(result)
             }
             writeOutcome = .succeeded(summary)
+            rememberColor(plan.record.rgbHex)
             toasts.success("Data written to tag")
             // Re-read so the panel shows what is actually on the tag, not what we intended.
             await read()
@@ -669,6 +743,38 @@ final class TagViewModel: ObservableObject {
 
     func cancelPendingWrite() {
         pendingPlan = nil
+    }
+
+    // MARK: Recently used colours
+
+    /// Records a colour the user has actually put on a tag or taken off one.
+    ///
+    /// Called from the two places a colour is *real* — a successful read of a decoded record, and
+    /// a successful write — never from the colour picker, which would fill the list with every
+    /// colour dragged past on the way to the intended one.
+    func rememberColor(_ rawHex: String) {
+        guard let hex = PaletteSwatch.normalisedHex(rawHex) else { return }
+        var updated = recentColors.filter { $0 != hex }
+        updated.insert(hex, at: 0)
+        if updated.count > Self.recentColorLimit {
+            updated.removeLast(updated.count - Self.recentColorLimit)
+        }
+        guard updated != recentColors else { return }
+        recentColors = updated
+        defaults.set(updated, forKey: StorageKeys.recentColors)
+    }
+
+    /// Defends against anything that is not a colour coming back out of `UserDefaults` — a
+    /// hand-edited plist, or a value written by a future version with a different shape.
+    private static func sanitisedColors(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for value in raw {
+            guard let hex = PaletteSwatch.normalisedHex(value), seen.insert(hex).inserted else { continue }
+            out.append(hex)
+            if out.count == recentColorLimit { break }
+        }
+        return out
     }
 
     // MARK: Colour naming

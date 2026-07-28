@@ -154,8 +154,20 @@ let mifareCardTests = TestSuite(name: "MIFARE Classic card operations", cases: [
     test("allows a trailer write with explicit opt-in") { t in
         let (_, card) = makeCard()
         _ = try card.authenticateAny(sector: 1, keys: [.default])
-        guard let trailer = t.unwrap([UInt8](hexString: "FFFFFFFFFFFFFF078069FFFFFFFFFFFF")) else { return }
+        // Write a trailer that installs a NEW key, so the re-key path is exercised.
+        guard let newKey = t.unwrap(MifareKey(hex: "A0A1A2A3A4A5")),
+              let trailer = t.unwrap([UInt8](hexString: "A0A1A2A3A4A5FF078069A0A1A2A3A4A5")) else { return }
         t.noThrow("opted-in trailer write") { try card.writeBlock(7, data: trailer, allowTrailer: true) }
+
+        // A real card drops authentication when a sector is re-keyed, and the old key no longer
+        // opens it. Reading back therefore requires re-authenticating with the key just written.
+        t.throwsError("reading a re-keyed sector without re-authenticating") {
+            _ = try card.readBlock(7)
+        }
+        t.throwsError(PCSCError.authenticationFailed(sector: 1)) {
+            _ = try card.authenticateAny(sector: 1, keys: [.default])
+        }
+        _ = try card.authenticateAny(sector: 1, keys: [newKey])
         t.equal(try card.readBlock(7), trailer)
     },
 

@@ -14,6 +14,9 @@ public enum TagError: Error, Equatable, CustomStringConvertible {
     /// read failed rather than that the card really holds `00 00 00 00`. Writing it back would
     /// author access bits from scratch and could permanently lock the sector.
     case unsafeTrailer(block: Int)
+    /// The tag was written, but reading it back did not return what was written. The write did
+    /// not take, whatever the reader reported.
+    case verificationFailed(block: Int, detail: String)
     /// The printer-type string does not fit sector 2, or is not ASCII.
     case invalidPrinterType(String)
 
@@ -25,6 +28,8 @@ public enum TagError: Error, Equatable, CustomStringConvertible {
             return "expected a 4-byte UID, got \(length) bytes; this tag family uses 4-byte UIDs only"
         case let .unsafeTrailer(block):
             return "refusing to write block \(block): its access bytes read back as zeros, which would risk locking the sector permanently"
+        case let .verificationFailed(block, detail):
+            return "write verification failed at block \(block): \(detail). The tag may be partly written — re-read it before relying on it"
         case let .invalidPrinterType(value):
             return "printer type \"\(value)\" must be at most \(TagService.sector2Length) ASCII characters"
         }
@@ -265,6 +270,13 @@ public final class TagService {
             wroteSector2 = true
         }
 
+        // VERIFY. A MIFARE write that returns 90 00 has been accepted by the reader, which is not
+        // the same as the bytes being on the tag: a card leaving the field mid-transaction, or a
+        // sector whose keys changed underneath us, both produce a "successful" write that did not
+        // land. Reading the record back and comparing is the only honest confirmation, and
+        // reporting a silent failure as success is the worst outcome available here.
+        try verifyRecord(expected: cipherBlocks, derivedKey: derivedKey, wroteTrailer: wroteTrailer)
+
         return TagWriteResult(uid: uid,
                               derivedKey: derivedKey,
                               backup: backup,
@@ -272,6 +284,41 @@ public final class TagService {
                               wroteTrailer: wroteTrailer,
                               wroteSector2: wroteSector2,
                               writtenBlocks: written)
+    }
+
+    /// Re-reads blocks 4–6 and confirms they hold exactly what was just written.
+    ///
+    /// Authentication is re-run first, because a trailer write changes the sector's keys: after
+    /// programming, only the derived key opens the sector, and continuing on the pre-write
+    /// session would read through stale authentication.
+    private func verifyRecord(expected: [[UInt8]], derivedKey: MifareKey, wroteTrailer: Bool) throws {
+        // After a trailer write the sector answers only to the derived key. Before one, the key
+        // is unchanged, so offer both rather than assuming which applies.
+        let keys: [MifareKey] = wroteTrailer ? [derivedKey] : [derivedKey, .default]
+        guard (try? card.authenticateAny(sector: Self.recordSector,
+                                         keys: keys,
+                                         keyTypes: keyTypeOrder)) != nil else {
+            throw TagError.verificationFailed(
+                block: Self.recordBlocks.first ?? 4,
+                detail: wroteTrailer
+                    ? "the tag would not re-open with the key just written to it"
+                    : "the tag would not re-open after writing")
+        }
+
+        for (block, want) in zip(Self.recordBlocks, expected) {
+            let got: [UInt8]
+            do {
+                got = try card.readBlock(block)
+            } catch {
+                throw TagError.verificationFailed(block: block,
+                                                  detail: "could not read it back (\(error.localizedDescription))")
+            }
+            guard got == want else {
+                throw TagError.verificationFailed(
+                    block: block,
+                    detail: "expected \(want.hexString) but the tag holds \(got.hexString)")
+            }
+        }
     }
 
     /// Reads a sector trailer and returns it with both keys replaced and the access bits intact.
