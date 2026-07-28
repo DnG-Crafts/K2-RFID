@@ -171,6 +171,15 @@ final class ReaderMonitor: ObservableObject {
     /// Rises each time a card is newly seen. Views observe it to auto-run "read on insert".
     @Published private(set) var insertionCount: Int = 0
 
+    /// Every PC/SC slot name the last poll enumerated, ungrouped.
+    ///
+    /// Diagnostics only, and the *only* place raw slot names are published: an ACR1552 publishes
+    /// two slots from one box, and presenting that as two readers is a lie about the user's
+    /// hardware, so everything user-facing goes through ``ReaderState/deviceNames`` instead. The
+    /// Reader screen shows these underneath the device name as secondary detail, because "which
+    /// slot did the tag land on" is a real question when a reader misbehaves.
+    @Published private(set) var slots: [String] = []
+
     /// Presence poll interval, and therefore the longest a tag can be on the reader without being
     /// noticed. ~13 polls per second.
     static let pollInterval: Duration = .milliseconds(75)
@@ -222,7 +231,8 @@ final class ReaderMonitor: ObservableObject {
     private func tick() async {
         guard !isBusy else { return }
         let snapshot = await engine.poll()
-        apply(snapshot)
+        apply(snapshot.state)
+        if slots != snapshot.slots { slots = snapshot.slots }
     }
 
     private func apply(_ snapshot: ReaderState) {
@@ -296,9 +306,18 @@ private final class PCSCEngine: @unchecked Sendable {
 
     // MARK: Async surface
 
-    func poll() async -> ReaderState {
+    /// One poll's result: the rendered state, plus the raw slot list behind it.
+    struct PollResult {
+        let state: ReaderState
+        let slots: [String]
+    }
+
+    func poll() async -> PollResult {
         await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: self.pollSync()) }
+            queue.async {
+                let state = self.pollSync()
+                continuation.resume(returning: PollResult(state: state, slots: self.cachedNames))
+            }
         }
     }
 

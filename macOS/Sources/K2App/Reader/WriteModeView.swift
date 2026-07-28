@@ -1,380 +1,400 @@
 import SwiftUI
 import K2Core
 
-/// Write mode: compose what should go on a tag, then send it through the confirmation sheet.
-///
-/// **Composing is independent of the reader.** Every control here works with an empty reader,
-/// because deciding what to write and having a tag in hand are separate acts — the common flow is
-/// to read a spool, take that tag off, and only then reach for the blank one. The single thing a
-/// tag is required for is the write itself, and ``TagView``'s action bar says so in words rather
-/// than leaving a dead button to be puzzled over.
-///
-/// Nothing in this file writes. The primary action calls `prepareWrite()`, which re-reads the tag
-/// and raises the confirmation sheet; the bytes only move from the sheet's own button
-/// (DECISIONS D-006).
-struct WriteModeView: View {
-    @ObservedObject var monitor: ReaderMonitor
-    @ObservedObject var model: TagViewModel
+// MARK: - One row
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.l) {
-                if model.prefill != nil {
-                    PrefillBanner(model: model)
-                }
-                WriteFormCard(model: model, enabled: !model.activity.isRunning)
-                DestinationCard(monitor: monitor, model: model)
-                if let outcome = model.writeOutcome {
-                    WriteOutcomeCard(outcome: outcome)
-                }
-            }
-            .padding(Theme.Spacing.xl)
-            .frame(maxWidth: 720, alignment: .leading)
-            .frame(maxWidth: .infinity)
-        }
-    }
+/// One row of the shared tag form.
+///
+/// Both modes build their rows through this, which is the mechanism behind "Read and Write look
+/// nearly identical": the label column is one width everywhere, the row floor is one height
+/// everywhere, and the only thing that differs between a read row and a write row is what is on
+/// the right of it. Flipping the mode switch cannot move a row, because there is only one row
+/// definition and both modes use it in the same order.
+enum TagFormMetrics {
+    /// Matches ``ValueRow``'s label column, so rows built either way line up.
+    static let labelWidth: CGFloat = 132
 }
 
-// MARK: - Provenance
-
-/// Where the values in the form came from, and how to get rid of them.
-///
-/// Prefilling silently would be a trap: "write the same configuration to a new tag" and "write a
-/// new configuration" produce identical-looking forms, and only one of them is what the user
-/// meant. So the origin is stated, staleness is stated once the values are edited, and both
-/// escapes — restore the tag's values, or empty the form back to defaults — are one click.
-private struct PrefillBanner: View {
-    @ObservedObject var model: TagViewModel
+struct TagFormRow<Content: View>: View {
+    let label: String
+    @ViewBuilder var content: Content
 
     var body: some View {
-        if let prefill = model.prefill {
-            HStack(alignment: .top, spacing: Theme.Spacing.m) {
-                Image(systemName: symbol)
-                    .foregroundStyle(Theme.accent)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    Text(title(prefill))
-                        .font(.callout.weight(.medium))
-                    Text(subtitle)
-                        .font(.callout)
-                        .foregroundStyle(Theme.secondaryLabel)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: Theme.Spacing.s)
-
-                VStack(alignment: .trailing, spacing: Theme.Spacing.xs) {
-                    if !model.draftMatchesPrefill {
-                        Button("Use Tag Values") {
-                            Task { await model.applyPrefill() }
-                        }
-                        .help("Loads the values read from tag \(prefill.uidSpaced) back into the form")
-                    }
-                    Button("Reset to Defaults") {
-                        Task { await model.resetDraft() }
-                    }
-                    .help("Empties the form back to the app defaults. The tag's values stay "
-                          + "available above.")
-                }
-                .buttonStyle(.link)
+        HStack(alignment: .center, spacing: Theme.Spacing.m) {
+            Text(label)
                 .font(.callout)
-            }
-            .padding(Theme.Spacing.m)
-            .background(Theme.accent.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: Theme.cornerRadiusSmall))
-            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadiusSmall)
-                .strokeBorder(Theme.accent.opacity(0.30), lineWidth: Theme.hairline))
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("\(title(prefill)). \(subtitle)")
+                .foregroundStyle(Theme.secondaryLabel)
+                .frame(width: TagFormMetrics.labelWidth, alignment: .leading)
+            content
+            Spacer(minLength: 0)
         }
-    }
-
-    private var symbol: String {
-        model.draftMatchesPrefill ? "tag.circle.fill" : "pencil.circle.fill"
-    }
-
-    private func title(_ prefill: TagPrefill) -> String {
-        guard model.draftSourceUID == prefill.uid else {
-            return "Tag \(prefill.uidSpaced) was read"
-        }
-        return model.draftIsEdited
-            ? "Edited — started from tag \(prefill.uidSpaced)"
-            : "From tag \(prefill.uidSpaced)"
-    }
-
-    private var subtitle: String {
-        guard let prefill = model.prefill else { return "" }
-        guard model.draftSourceUID == prefill.uid else {
-            return "Its values are not in this form. Load them to write the same spool again."
-        }
-        return model.draftIsEdited
-            ? "The form no longer matches that tag. The edited values are what will be written."
-            : "These values were read from that tag. Write them to a fresh tag, or change "
-              + "anything below first."
+        // A read row is text and a write row is a control; without a floor the form would visibly
+        // shrink when the mode switch is flipped, which is exactly what "same shape" rules out.
+        .frame(minHeight: 24)
     }
 }
 
-// MARK: - Destination
+/// The placeholder every unknown value uses, in both modes.
+private let emptyValue = "—"
 
-/// What this write would land on, including "nothing yet".
+// MARK: - The shared form
+
+/// The one form both modes render: same rows, same order, same labels, same geometry.
 ///
-/// The write form is usable with an empty reader, which means the screen has to answer "and where
-/// is this going?" explicitly rather than leaving it to be inferred from a greyed-out button.
-private struct DestinationCard: View {
+/// Read mode fills it from the tag and renders plain text. Write mode fills it from the draft and
+/// renders controls. Disabled controls were rejected for the read case on purpose — a greyed-out
+/// picker reads as *broken*, not as *informational*, and a screen reader announces it as an
+/// unavailable control rather than as a value.
+///
+/// The Windows cascade (`printer → brand → material → weight → colour`, `MainForm.cs:723-736,
+/// 938-956, 698-712`) is preserved exactly in the editable case; picking a printer family reloads
+/// the catalogue and repopulates brands, picking a brand repopulates materials and selects the
+/// first, and picking a material resolves the `base.id` that is written to the tag.
+struct TagFormCard: View {
     @ObservedObject var monitor: ReaderMonitor
     @ObservedObject var model: TagViewModel
+    @ObservedObject private var catalog: MaterialCatalog
+
+    init(monitor: ReaderMonitor, model: TagViewModel) {
+        self.monitor = monitor
+        self.model = model
+        self.catalog = model.catalog
+    }
+
+    private var isEditable: Bool { model.mode == .write }
+
+    /// The record Read mode displays. Nil while a read is in flight, on a blank tag, and before
+    /// anything has been read.
+    private var record: SpoolRecord? {
+        model.activity.supersedesTagContents ? nil : model.condition?.record
+    }
 
     var body: some View {
-        Card("Destination", symbol: "dot.radiowaves.left.and.right", accessory: AnyView(pill)) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                content
+        Card("Spool Tag", symbol: "tag", accessory: AnyView(statePill)) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                TagFormRow(label: "Tag ID") { tagID }
                 Divider()
-                Label("The tag is read again and a full before/after diff is shown before "
-                      + "anything is written.",
-                      systemImage: "checkmark.shield")
-                    .font(.callout)
-                    .foregroundStyle(Theme.secondaryLabel)
-                    .fixedSize(horizontal: false, vertical: true)
+                TagFormRow(label: "Printer") { printer }
+                TagFormRow(label: "Brand") { brand }
+                TagFormRow(label: "Material") { material }
+                TagFormRow(label: "Material ID") { materialID }
+                TagFormRow(label: "Weight") { weight }
+                TagFormRow(label: "Colour") { colour }
+                TagFormRow(label: "Serial number") { serial }
+
+                footer
             }
+        }
+    }
+
+    // MARK: Rows
+
+    @ViewBuilder
+    private var tagID: some View {
+        // Identical in both modes: the tag on the reader is a fact, never a composed value.
+        let uid = monitor.state.card?.uidSpaced ?? model.lastRead?.uid.hexStringSpaced
+        let isLive = monitor.state.card != nil
+        HStack(spacing: Theme.Spacing.s) {
+            Text(uid ?? emptyValue)
+                .font(Theme.mono)
+                .textSelection(.enabled)
+            if uid != nil, !isLive {
+                // The quiet indicator that replaces the old "Last Tag Read" block: the record is
+                // still shown, it just says which tag it belongs to and that the tag is gone.
+                Text("not on the reader")
+                    .font(.caption)
+                    .foregroundStyle(Theme.tertiaryLabel)
+            }
+            if let uid {
+                CopyButton(value: uid, what: "Tag ID")
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Tag ID, \(uid ?? "none")"
+                            + (uid != nil && !isLive ? ", not on the reader" : ""))
+    }
+
+    @ViewBuilder
+    private var printer: some View {
+        if isEditable {
+            Picker("Printer", selection: printerBinding) {
+                Text("None").tag(PrinterType?.none)
+                ForEach(PrinterType.allCases, id: \.self) { type in
+                    Text(type.displayName).tag(PrinterType?.some(type))
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 260, alignment: .leading)
+            .help("Chooses the material catalogue, and is written to sector 2 in plaintext.")
+        } else {
+            // Sector 2 holds a free-text string. Show the family name when it names one, and the
+            // raw string otherwise — the tag is the authority, not the picker's list.
+            let raw = model.lastRead?.printerType.flatMap { $0.isEmpty ? nil : $0 }
+            readOnly(raw.map { PrinterType(identifying: $0)?.displayName ?? $0 })
         }
     }
 
     @ViewBuilder
-    private var content: some View {
-        switch monitor.state {
-        case .starting:
-            Text("Connecting to the reader…")
-                .font(.callout)
-                .foregroundStyle(Theme.secondaryLabel)
+    private var brand: some View {
+        if isEditable, model.usesCatalog {
+            Picker("Brand", selection: vendorBinding) {
+                ForEach(catalog.vendors, id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 260, alignment: .leading)
+            .disabled(catalog.vendors.isEmpty)
+        } else if isEditable {
+            readOnly(nil, hint: "Typing the material ID directly")
+        } else {
+            readOnly(filament(for: record?.materialId)?.vendor)
+        }
+    }
 
-        case let .subsystemUnavailable(message):
-            note("The smart card service is unavailable, so nothing can be written yet.",
-                 detail: message)
-
-        case .noReader:
-            note("No reader is connected. Plug one in, then place a tag on it.")
-
-        case .idle:
-            note("No tag on the reader. Keep composing — place a tag when you are ready to write.")
-
-        case let .cardPresent(identity):
-            if identity.isUsable {
-                VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                    ValueRow(label: "Tag ID", value: identity.uidSpaced)
-                    ValueRow(label: "Card type", value: identity.type.description,
-                             monospaced: false, copyable: false)
-                    Text(conditionText)
-                        .font(.callout)
-                        .foregroundStyle(Theme.secondaryLabel)
-                        .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder
+    private var material: some View {
+        if isEditable, model.usesCatalog {
+            Picker("Material", selection: materialBinding) {
+                ForEach(model.materialsForSelectedVendor) { filament in
+                    Text(label(for: filament)).tag(filament.id)
                 }
-            } else {
-                note("The tag on the reader is not one this app can write.",
-                     detail: identity.type.description)
+            }
+            .labelsHidden()
+            .frame(maxWidth: 260, alignment: .leading)
+            .disabled(model.materialsForSelectedVendor.isEmpty)
+        } else if isEditable {
+            readOnly(nil, hint: "Typing the material ID directly")
+        } else {
+            readOnly(filament(for: record?.materialId).map(label(for:)))
+        }
+    }
+
+    @ViewBuilder
+    private var materialID: some View {
+        if isEditable, model.usesCatalog {
+            HStack(spacing: Theme.Spacing.s) {
+                Text(model.draft.materialID.isEmpty ? emptyValue : model.draft.materialID)
+                    .font(Theme.mono)
+                    .textSelection(.enabled)
+                Button("Enter Manually") { model.manualMaterialEntry = true }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .help("Types the five-character base.id by hand instead of picking it")
+            }
+        } else if isEditable {
+            HStack(spacing: Theme.Spacing.s) {
+                TextField("Material ID", text: $model.draft.materialID, prompt: Text("00001"))
+                    .textFieldStyle(.roundedBorder)
+                    .font(Theme.mono)
+                    .frame(width: 110)
+                    .labelsHidden()
+                    .accessibilityLabel("Material ID")
+                    .help("The five-character base.id from the material database")
+                if catalog.isReady {
+                    Button("Use the Catalogue") {
+                        model.manualMaterialEntry = false
+                        model.selectMaterial(id: model.draft.materialID)
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                }
+            }
+        } else {
+            readOnly(record?.materialId, monospaced: true)
+        }
+    }
+
+    @ViewBuilder
+    private var weight: some View {
+        if isEditable {
+            Picker("Weight", selection: $model.draft.weight) {
+                ForEach(FilamentLength.allCases, id: \.self) { length in
+                    Text(length.label).tag(length)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 180, alignment: .leading)
+        } else {
+            readOnly(record.map { $0.knownLength?.label ?? "\($0.weightGrams) g" })
+        }
+    }
+
+    @ViewBuilder
+    private var colour: some View {
+        if isEditable {
+            FilamentColorField(color: $model.draft.color,
+                               isEditable: true,
+                               catalogue: catalogueSwatch,
+                               recents: recentSwatches)
+        } else if let hex = record?.rgbHex, let colour = Color(tagHex: hex) {
+            FilamentColorField(color: .constant(colour),
+                               isEditable: false,
+                               catalogue: nil,
+                               recents: [])
+        } else {
+            readOnly(nil)
+        }
+    }
+
+    @ViewBuilder
+    private var serial: some View {
+        if isEditable {
+            TextField("Serial number", text: $model.draft.serialNumber)
+                .textFieldStyle(.roundedBorder)
+                .font(Theme.mono)
+                .frame(width: 110)
+                .labelsHidden()
+                .accessibilityLabel("Serial number")
+                .help("Six digits. The Windows app always writes 000001.")
+        } else {
+            readOnly(record?.serialNumber, monospaced: true)
+        }
+    }
+
+    /// A value, or the placeholder, rendered as plain selectable text.
+    private func readOnly(_ value: String?, monospaced: Bool = false, hint: String? = nil) -> some View {
+        HStack(spacing: Theme.Spacing.s) {
+            Text(value ?? emptyValue)
+                .font(monospaced ? Theme.mono : .callout)
+                .foregroundStyle(value == nil ? Theme.tertiaryLabel : Theme.label)
+                .textSelection(.enabled)
+            if let hint {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(Theme.tertiaryLabel)
             }
         }
     }
 
-    private func note(_ text: String, detail: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Label(text, systemImage: "info.circle")
+    // MARK: Footer
+
+    /// Everything the rows themselves cannot say: what state the tag is in, where the composed
+    /// values came from, and what is wrong with them.
+    @ViewBuilder
+    private var footer: some View {
+        let lines = footerNotes
+        if !lines.isEmpty || provenance != nil || (isEditable && !model.draft.validationIssues.isEmpty) {
+            Divider()
+                .padding(.top, Theme.Spacing.xs)
+        }
+
+        ForEach(lines, id: \.self) { line in
+            Text(line)
                 .font(.callout)
                 .foregroundStyle(Theme.secondaryLabel)
                 .fixedSize(horizontal: false, vertical: true)
-            if let detail {
-                Text(detail)
-                    .font(Theme.monoSmall)
-                    .foregroundStyle(Theme.tertiaryLabel)
-                    .textSelection(.enabled)
+        }
+
+        if isEditable, let provenance {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.s) {
+                Text(provenance)
+                    .font(.callout)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: Theme.Spacing.s)
+                if !model.draftMatchesPrefill, model.prefill != nil {
+                    Button("Use Tag Values") { Task { await model.applyPrefill() } }
+                        .buttonStyle(.link)
+                        .font(.callout)
+                }
+                Button("Reset") { Task { await model.resetDraft() } }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .help("Empties the form back to the app defaults")
             }
         }
-    }
 
-    private var conditionText: String {
-        guard model.lastRead != nil, let condition = model.condition else {
-            return "This tag has not been read yet. It is read as part of the write, so the "
-                 + "confirmation still shows exactly what changes."
-        }
-        switch condition {
-        case .blank:
-            return "This tag is blank. Writing programs it for the first time, which also "
-                 + "rewrites its sector 1 keys."
-        case .programmed:
-            return "This tag already holds a spool record. Writing replaces it."
-        case .unrecognisedPayload:
-            return "This tag holds data that does not decode as a spool record. Writing "
-                 + "replaces it."
-        }
-    }
-
-    @ViewBuilder
-    private var pill: some View {
-        if let identity = monitor.state.card, identity.isUsable {
-            StatusPill(symbol: "checkmark.seal.fill", text: "Tag ready", tone: .good)
-        } else {
-            StatusPill(symbol: "dot.radiowaves.left.and.right", text: "No tag", tone: .neutral)
-        }
-    }
-}
-
-// MARK: - Write form
-
-/// The write form: the Windows `printer → brand → material → weight → colour` cascade
-/// (`MainForm.cs:723-736, 938-956, 698-712`), rebuilt as a grouped `Form`.
-///
-/// The cascade is preserved exactly — picking a printer family reloads the catalogue and
-/// repopulates brands; picking a brand repopulates materials and selects the first; picking a
-/// material resolves the `base.id` that is written to the tag. What changed:
-///
-/// * The four Windows combos carry **no labels at all** (`MainForm.Designer.cs:116-178`). They
-///   have labels here, as §8.2 requires.
-/// * The resolved material ID is shown, read-only, so it is obvious what will land on the tag.
-/// * If no catalogue is available for the family, the form degrades to manual ID entry instead of
-///   becoming unusable.
-/// * It no longer requires a tag to be present. It is a composition surface, not a tag editor.
-private struct WriteFormCard: View {
-    @ObservedObject var model: TagViewModel
-    @ObservedObject private var catalog: MaterialCatalog
-    let enabled: Bool
-
-    init(model: TagViewModel, enabled: Bool) {
-        self.model = model
-        self.catalog = model.catalog
-        self.enabled = enabled
-    }
-
-    var body: some View {
-        Card("Write", symbol: "square.and.pencil", accessory: AnyView(catalogPill)) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
-                Form {
-                    // 1 — printer family. Selects the catalogue *and* is the sector-2 string,
-                    // exactly as `printerModel` does on Windows.
-                    Picker("Printer", selection: printerBinding) {
-                        Text("None").tag(PrinterType?.none)
-                        ForEach(PrinterType.allCases, id: \.self) { type in
-                            Text(type.displayName).tag(PrinterType?.some(type))
-                        }
-                    }
-                    .help("Chooses the material catalogue, and is written to sector 2 in plaintext.")
-
-                    if model.usesCatalog {
-                        // 2 — brand.
-                        Picker("Brand", selection: vendorBinding) {
-                            ForEach(catalog.vendors, id: \.self) { Text($0).tag($0) }
-                        }
-                        .disabled(catalog.vendors.isEmpty)
-
-                        // 3 — material. The selection resolves the id written to the tag.
-                        Picker("Material", selection: materialBinding) {
-                            ForEach(model.materialsForSelectedVendor) { filament in
-                                Text(label(for: filament)).tag(filament.id)
-                            }
-                        }
-                        .disabled(model.materialsForSelectedVendor.isEmpty)
-
-                        LabeledContent("Material ID") {
-                            HStack(spacing: Theme.Spacing.s) {
-                                Text(model.draft.materialID.isEmpty ? "—" : model.draft.materialID)
-                                    .font(Theme.mono)
-                                    .textSelection(.enabled)
-                                Button("Enter Manually") { model.manualMaterialEntry = true }
-                                    .buttonStyle(.link)
-                                    .font(.callout)
-                            }
-                        }
-                    } else {
-                        TextField("Material ID", text: $model.draft.materialID,
-                                  prompt: Text("00001"))
-                            .textFieldStyle(.roundedBorder)
-                            .font(Theme.mono)
-                            .help("The five-character base.id from the material database")
-                        if catalog.isReady {
-                            Button("Use the Catalogue") {
-                                model.manualMaterialEntry = false
-                                model.selectMaterial(id: model.draft.materialID)
-                            }
-                            .buttonStyle(.link)
-                        }
-                    }
-
-                    // 4 — weight. Static list, identical to `materialWeight`'s five items.
-                    Picker("Weight", selection: $model.draft.weight) {
-                        ForEach(FilamentLength.allCases, id: \.self) { length in
-                            Text(length.label).tag(length)
-                        }
-                    }
-
-                    TextField("Serial number", text: $model.draft.serialNumber)
-                        .textFieldStyle(.roundedBorder)
-                        .font(Theme.mono)
-                        .help("Six digits. The Windows app always writes 000001.")
-                }
-                .formStyle(.grouped)
-                .scrollDisabled(true)
-                // The row count varies with the cascade (7 rows with a catalogue, 5 without), and
-                // a `Form` inside a `ScrollView` has no intrinsic height to fall back on. The
-                // ceiling is set above the tallest arrangement: too much whitespace is a far
-                // better failure than a clipped control.
-                .frame(maxHeight: 460)
-
-                // 5 — colour. Lives outside the `Form` rather than in it: it is several rows of
-                // swatches tall, and the `Form` is already capped at a height chosen for
-                // single-line rows (see above) inside a `ScrollView` that gives it no intrinsic
-                // height to grow into. `Other…` inside it is the same `ColorPicker` that used to
-                // be the whole control, so the Win32 `ColorDialog` behaviour
-                // (`MainForm.cs:698-712`) is still one click away — and `Color.rgb8` still does
-                // the sRGB conversion that keeps the encoded hex faithful.
-                FilamentColorControl(color: $model.draft.color,
-                                     catalogue: catalogueSwatch,
-                                     recents: recentSwatches)
-
-                Divider()
-
-                HStack(spacing: Theme.Spacing.s) {
-                    ColorSwatch(color: model.draft.color, hex: model.draft.colorHex)
-                    if let name = model.draftColorName {
-                        Text(name)
-                            .font(.callout)
-                            .foregroundStyle(Theme.secondaryLabel)
-                    }
-                    Spacer()
-                    if !model.draft.materialLabel.isEmpty {
-                        Text(model.draft.materialLabel)
-                            .font(.callout)
-                            .foregroundStyle(Theme.secondaryLabel)
-                    }
-                }
-
-                if case let .unavailable(reason) = catalog.state {
-                    Label("Catalogue unavailable — \(reason) Enter the material ID by hand.",
-                          systemImage: "tray.slash")
+        if isEditable, !model.draft.validationIssues.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                ForEach(model.draft.validationIssues, id: \.self) { issue in
+                    Label(issue, systemImage: "exclamationmark.circle")
                         .font(.callout)
-                        .foregroundStyle(Theme.secondaryLabel)
+                        .foregroundStyle(Theme.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Form problems")
+        }
+    }
 
-                if !model.draft.validationIssues.isEmpty {
-                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        ForEach(model.draft.validationIssues, id: \.self) { issue in
-                            Label(issue, systemImage: "exclamationmark.circle")
-                                .font(.callout)
-                                .foregroundStyle(Theme.warning)
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Form problems")
-                }
+    /// The one quiet inline sentence the empty and unusual states get, instead of a whole
+    /// different screen. The layout never changes; only this line does.
+    private var footerNotes: [String] {
+        if model.activity.supersedesTagContents { return [model.activity.label] }
+        if isEditable {
+            if case let .unavailable(reason) = catalog.state {
+                return ["Catalogue unavailable — \(reason) Enter the material ID by hand."]
+            }
+            return []
+        }
+        if let failure = model.readFailure {
+            return ["This tag could not be read — \(failure)",
+                    "Sector 1 did not open with either the UID-derived key or the factory key."]
+        }
+        switch model.condition {
+        case .none:
+            return monitor.state.card == nil
+                ? ["Place a tag on the reader. It is read automatically."]
+                : ["Not read yet. Reading starts on its own; ⌘R tries again."]
+        case .some(.blank):
+            return ["This tag is blank: sector 1 opened with the factory key and holds no spool "
+                    + "record. Writing it programs it for the first time."]
+        case let .some(.unrecognisedPayload(reason)):
+            return ["This tag was programmed by an app in this family, but sector 1 does not "
+                    + "decode to a spool record.", reason]
+        case .some(.programmed):
+            return []
+        }
+    }
+
+    /// Where the values in the write form came from. Prefilling silently would be a trap: "write
+    /// the same spool again" and "write something new" produce identical-looking forms.
+    private var provenance: String? {
+        guard let prefill = model.prefill else { return nil }
+        guard model.draftSourceUID == prefill.uid else {
+            return "Tag \(prefill.uidSpaced) was read. Its values are not in this form."
+        }
+        return model.draftIsEdited
+            ? "Edited — started from tag \(prefill.uidSpaced)."
+            : "These values were read from tag \(prefill.uidSpaced)."
+    }
+
+    // MARK: Accessory
+
+    @ViewBuilder
+    private var statePill: some View {
+        if model.activity.isRunning {
+            StatusPill(symbol: "hourglass", text: shortActivity, tone: .active, isBusy: true)
+        } else if model.readFailure != nil {
+            StatusPill(symbol: "exclamationmark.triangle.fill", text: "Unreadable", tone: .bad)
+        } else {
+            switch model.condition {
+            case .none:
+                StatusPill(symbol: "questionmark.circle", text: "No tag read", tone: .neutral)
+            case .some(.blank):
+                StatusPill(symbol: "square.dashed", text: "Blank tag", tone: .neutral)
+            case .some(.programmed):
+                StatusPill(symbol: "checkmark.seal.fill", text: "Programmed", tone: .good)
+            case .some(.unrecognisedPayload):
+                StatusPill(symbol: "questionmark.square.dashed",
+                           text: "Unrecognised", tone: .caution)
             }
         }
-        .disabled(!enabled)
+    }
+
+    private var shortActivity: String {
+        switch model.activity {
+        case .idle: return ""
+        case .reading: return "Reading"
+        case .preparingWrite: return "Checking"
+        case .writing: return "Writing"
+        }
     }
 
     // MARK: Colour palette sources
 
     /// The selected filament's own colour, when the database carries something that is not the
-    /// `#ffffff`/`#000000` placeholder every shipped record holds. Correct precedence, and in
-    /// practice it will almost never fire — see ``PaletteSwatch/catalogue(for:)``.
+    /// `#ffffff`/`#000000` placeholder every shipped record holds.
     private var catalogueSwatch: PaletteSwatch? {
         PaletteSwatch.catalogue(for: catalog.filament(id: model.draft.materialID))
     }
@@ -405,75 +425,195 @@ private struct WriteFormCard: View {
                 set: { model.selectMaterial(id: $0) })
     }
 
+    private func filament(for id: String?) -> Filament? {
+        guard let id else { return nil }
+        return catalog.filament(id: id)
+    }
+
     private func label(for filament: Filament) -> String {
         filament.materialType.isEmpty || filament.name.contains(filament.materialType)
             ? filament.name
             : "\(filament.name) · \(filament.materialType)"
     }
+}
+
+// MARK: - Auto-write
+
+/// The armed-state indicator and the off switch for auto-write.
+///
+/// This exists because auto-write is a mode in which *touching the reader changes a tag*. That has
+/// to be legible before it happens, not inferred afterwards from a toast, so the state is a
+/// sentence and a pill rather than a silent behaviour. The switch is here, next to the thing it
+/// governs, rather than in a preferences pane.
+struct AutoWriteCard: View {
+    @ObservedObject var monitor: ReaderMonitor
+    @ObservedObject var model: TagViewModel
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        Card("Auto-Write", symbol: "bolt.fill", accessory: AnyView(pill)) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                Toggle("Write automatically when a tag is presented",
+                       isOn: $model.autoWriteEnabled)
+                    .help("When off, nothing is written until you choose Write Tag… (⇧⌘W) and "
+                          + "confirm the before/after diff.")
+
+                Text(stateLine)
+                    .font(.callout)
+                    .foregroundStyle(model.autoWriteEnabled ? Theme.label : Theme.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+
+                if let skipped = model.autoWriteSkipped {
+                    Label(skipped, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(Theme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if model.autoWriteEnabled {
+                    Divider()
+                    // The one write auto-write will not do on its own. Surfaced here, next to the
+                    // behaviour it changes, rather than left to be discovered in a sheet.
+                    Toggle("Allow writing sector keys (advanced)",
+                           isOn: $settings.advancedTagOperations)
+                        .toggleStyle(.checkbox)
+                    Text(settings.advancedTagOperations
+                         ? "Blank tags are programmed automatically. Programming rewrites sector "
+                           + "1's keys and cannot be undone."
+                         : "A blank tag needs its sector 1 keys rewritten, which cannot be "
+                           + "undone — presenting one opens the confirmation sheet instead of "
+                           + "writing it.")
+                        .font(.callout)
+                        .foregroundStyle(Theme.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var stateLine: String {
+        switch model.autoWriteState {
+        case .off:
+            return "Off. Nothing is written until you choose Write Tag… (⇧⌘W) and confirm."
+        case let .blocked(issue):
+            return "Not ready — \(issue)"
+        case let .busy(label):
+            return label
+        case .armed:
+            return monitor.state.card == nil
+                ? "Ready — present a tag to write."
+                : "Ready — writing the tag on the reader."
+        case .handled:
+            return "Ready — present a tag to write. The tag on the reader now has already been "
+                 + "handled; lift it and put it back to write it again, or press ⇧⌘W."
+        }
+    }
 
     @ViewBuilder
-    private var catalogPill: some View {
-        switch catalog.state {
-        case .loading:
-            StatusPill(symbol: "hourglass", text: "Loading catalogue", tone: .neutral, isBusy: true)
-        case .ready:
-            StatusPill(symbol: "square.stack.3d.up",
-                       text: "\(catalog.filaments.count) filaments", tone: .neutral)
-        case .unavailable:
-            StatusPill(symbol: "tray.slash", text: "No catalogue", tone: .caution)
-        case .idle:
-            EmptyView()
+    private var pill: some View {
+        switch model.autoWriteState {
+        case .off:
+            StatusPill(symbol: "pause.circle.fill", text: "Off", tone: .neutral)
+        case .blocked:
+            StatusPill(symbol: "exclamationmark.circle.fill", text: "Not ready", tone: .caution)
+        case .busy:
+            StatusPill(symbol: "hourglass", text: "Working", tone: .active, isBusy: true)
+        case .armed:
+            StatusPill(symbol: "bolt.fill", text: "Ready", tone: .good)
+        case .handled:
+            StatusPill(symbol: "checkmark.circle.fill", text: "Tag handled", tone: .good)
         }
     }
 }
 
 // MARK: - Write outcome
 
-private struct WriteOutcomeCard: View {
+/// The persistent record of the last write.
+///
+/// A successful write used to produce a two-second toast and nothing else, which is what made the
+/// stale-record bug so confusing: the only evidence a write had happened vanished before the user
+/// looked away from the tag. This panel names what was written and to which tag, states whether
+/// the app has actually seen those bytes come back off the card, and stays until the next read or
+/// a different tag.
+struct WriteOutcomeCard: View {
     let outcome: WriteOutcome
+    @ObservedObject var model: TagViewModel
     @Environment(\.toastCenter) private var toasts
 
     var body: some View {
         switch outcome {
         case let .succeeded(summary):
-            Card("Write Succeeded", symbol: "checkmark.seal") {
+            Card("Write Succeeded", symbol: "checkmark.seal", accessory: AnyView(readbackPill)) {
                 VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                    Label("Data written to tag", systemImage: "checkmark.circle.fill")
+                    Label("Written to tag \(summary.uidSpaced)", systemImage: "checkmark.circle.fill")
                         .font(.headline)
                         .foregroundStyle(Theme.success)
-                    ValueRow(label: "Tag ID", value: summary.uid.hexStringSpaced)
-                    ValueRow(label: "Blocks written",
-                             value: summary.blocksWritten.map(String.init).joined(separator: ", "),
-                             copyable: false)
-                    ValueRow(label: "Sector 2",
-                             value: summary.wroteSector2 ? "written" : "skipped — could not authenticate",
+
+                    ValueRow(label: "Material",
+                             value: summary.materialLabel.isEmpty
+                                 ? summary.record.materialId
+                                 : "\(summary.materialLabel) (\(summary.record.materialId))",
                              monospaced: false, copyable: false)
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.m) {
+                        Text("Colour")
+                            .font(.callout)
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .frame(width: TagFormMetrics.labelWidth, alignment: .leading)
+                        ColorSwatch(color: Color(tagHex: summary.record.rgbHex) ?? .gray,
+                                    hex: summary.record.rgbHex)
+                        Spacer(minLength: 0)
+                    }
+                    ValueRow(label: "Serial number", value: summary.record.serialNumber)
+                    ValueRow(label: "Weight",
+                             value: summary.record.knownLength?.label ?? "\(summary.record.weightGrams) g",
+                             monospaced: false, copyable: false)
+                    ValueRow(label: "Printer (sector 2)",
+                             value: summary.wroteSector2
+                                 ? (summary.printerTypeString.isEmpty ? "cleared" : summary.printerTypeString)
+                                 : "skipped — could not authenticate",
+                             monospaced: false, copyable: false)
+
+                    Divider()
+                    readbackNote
+
                     if summary.wroteTrailer {
                         Label("Sector 1 keys were rewritten (first-time programming).",
                               systemImage: "key.fill")
                             .font(.callout)
                             .foregroundStyle(Theme.warning)
                     }
-                    Divider()
-                    Label("A backup of \(summary.backupSectorCount) readable "
-                          + "sector\(summary.backupSectorCount == 1 ? "" : "s") was taken "
-                          + "before the first write.",
-                          systemImage: "arrow.counterclockwise.circle")
-                        .font(.callout)
-                        .foregroundStyle(Theme.secondaryLabel)
-                    if !summary.backupFailedSectors.isEmpty {
-                        Text("Sectors that could not be backed up: "
-                             + summary.backupFailedSectors.map(String.init).joined(separator: ", "))
-                            .font(.callout)
-                            .foregroundStyle(Theme.tertiaryLabel)
+
+                    DisclosureGroup("Details") {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                            ValueRow(label: "Blocks written",
+                                     value: summary.blocksWritten.map(String.init).joined(separator: ", "),
+                                     copyable: false)
+                            Label("A backup of \(summary.backupSectorCount) readable "
+                                  + "sector\(summary.backupSectorCount == 1 ? "" : "s") was taken "
+                                  + "before the first write.",
+                                  systemImage: "arrow.counterclockwise.circle")
+                                .font(.callout)
+                                .foregroundStyle(Theme.secondaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !summary.backupFailedSectors.isEmpty {
+                                Text("Sectors that could not be backed up: "
+                                     + summary.backupFailedSectors.map(String.init).joined(separator: ", "))
+                                    .font(.callout)
+                                    .foregroundStyle(Theme.tertiaryLabel)
+                            }
+                            HStack {
+                                Spacer()
+                                Button("Save Backup…") { saveBackup(summary) }
+                                    .help("Writes the pre-write sector dump to a text file")
+                            }
+                        }
+                        .padding(.top, Theme.Spacing.s)
                     }
-                    HStack {
-                        Spacer()
-                        Button("Save Backup…") { saveBackup(summary) }
-                            .help("Writes the pre-write sector dump to a text file")
-                    }
+                    .font(.callout)
                 }
             }
+
         case let .failed(message):
             Card("Write Failed", symbol: "xmark.octagon") {
                 VStack(alignment: .leading, spacing: Theme.Spacing.s) {
@@ -485,11 +625,66 @@ private struct WriteOutcomeCard: View {
                         .font(.callout)
                         .textSelection(.enabled)
                         .foregroundStyle(Theme.secondaryLabel)
-                    Text("Switch to Read to see the tag's current contents before retrying.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Switch to Read, or press ⌘R, to see the tag's current contents before "
+                         + "retrying.")
                         .font(.callout)
                         .foregroundStyle(Theme.tertiaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+
+    /// The honest version of "did it work". A failed read-back is **not** a failed write — the
+    /// bytes were verified block-by-block by `TagService` before this panel existed — so it is
+    /// stated as a display problem with a way to try again, never as an error about the tag.
+    @ViewBuilder
+    private var readbackNote: some View {
+        switch model.readback {
+        case .confirmed:
+            Label("The tag was read again straight after the write, and the values above are "
+                  + "what came back off it.",
+                  systemImage: "checkmark.shield.fill")
+                .font(.callout)
+                .foregroundStyle(Theme.success)
+                .fixedSize(horizontal: false, vertical: true)
+
+        case let .unavailable(reason):
+            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                Label("The write completed and was verified, but the tag could not be read back, "
+                      + "so this panel shows what was sent rather than what was read.",
+                      systemImage: "questionmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(Theme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(reason)
+                    .font(Theme.monoSmall)
+                    .foregroundStyle(Theme.tertiaryLabel)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Read the Tag Again") { Task { await model.retryReadback() } }
+                        .disabled(model.activity.isRunning)
+                        .help("Reads the tag again so the values above can be confirmed")
+                }
+            }
+
+        case .none:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var readbackPill: some View {
+        switch model.readback {
+        case .confirmed:
+            StatusPill(symbol: "checkmark.shield.fill", text: "Read back", tone: .good)
+        case .unavailable:
+            StatusPill(symbol: "questionmark.circle.fill", text: "Not read back", tone: .caution)
+        case .none:
+            EmptyView()
         }
     }
 

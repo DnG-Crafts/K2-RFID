@@ -125,7 +125,13 @@ struct WriteDiffRow: Identifiable, Equatable {
 /// DECISIONS D-006: "read-before-write with a full pre-write diff shown to the user; explicit
 /// confirmation for any destructive operation; automatic backup dump of all readable sectors
 /// before any write; key/trailer modification gated behind an explicit advanced toggle."
-/// This type is that decision made concrete — nothing writes without one.
+///
+/// Nothing writes without one of these, and that has not changed. What *has* changed, at the tool
+/// owner's explicit instruction, is that the plan is not always **shown**: in Write mode with
+/// auto-write on, presenting a tag builds this plan, checks it, and commits it without raising the
+/// sheet — see ``TagViewModel/autoWriteIfNeeded(card:allowTrailerWrite:)``. The read-before-write,
+/// the diff, the backup and the trailer gate all survive intact; only the confirmation click is
+/// gone, because in Write mode the presentation of the tag *is* the confirmation.
 struct WritePlan: Identifiable, Equatable {
     let id = UUID()
     /// The tag this plan was computed against. Re-checked at commit time; a swapped tag aborts.
@@ -153,10 +159,34 @@ enum WriteOutcome: Equatable {
     case failed(String)
 }
 
+/// What the post-write read-back established.
+///
+/// A write that reports success is not the same thing as a tag that holds the bytes. `TagService`
+/// already verifies blocks 4–6 against what it sent, but that verification is internal and throws
+/// away what it read; the panel on screen has to be a record that came **off the card**, or the
+/// screen is once again asserting something it has not checked. This is that distinction, made
+/// visible.
+enum PostWriteReadback: Equatable {
+    /// The tag was read again, in the same card session as the write, and the record on screen is
+    /// that read.
+    case confirmed
+    /// The write succeeded but the tag could not be read again — so the tag very likely does hold
+    /// the new record, and the app simply cannot show it. Never rendered as a write failure.
+    case unavailable(String)
+}
+
 /// A flattened, `Equatable` view of `TagWriteResult` — the result type itself is not `Equatable`
 /// and carries a whole card dump, which the view layer has no business diffing.
+///
+/// It also carries the *content* that was written (record, material label, printer string). The
+/// success panel has to be able to name what landed on the tag — "Data written to tag" with no
+/// values under it is what let a stale record on the rest of the screen read as a failed write.
 struct WriteSummary: Equatable {
     let uid: [UInt8]
+    let record: SpoolRecord
+    /// `Creality · Hyper PLA`, when the catalogue could name the id. Display only.
+    let materialLabel: String
+    let printerTypeString: String
     let wasAlreadyProgrammed: Bool
     let wroteTrailer: Bool
     let wroteSector2: Bool
@@ -165,6 +195,8 @@ struct WriteSummary: Equatable {
     let backupFailedSectors: [Int]
     /// The backup rendered as a text dump, ready to be written to disk on request.
     let backupDump: String
+
+    var uidSpaced: String { uid.hexStringSpaced }
 }
 
 // MARK: - Material catalogue
@@ -290,9 +322,38 @@ final class TagViewModel: ObservableObject {
             case .idle: return ""
             case .reading: return "Reading tag…"
             case .preparingWrite: return "Checking tag…"
-            case .writing: return "Writing tag…"
+            case .writing: return "Writing tag, then reading it back…"
             }
         }
+
+        /// True while whatever record is on screen is known not to describe the tag any more.
+        ///
+        /// A write ends in a read-back inside the same card session, so from the first write APDU
+        /// until that read lands there is no trustworthy record to show. Rendering the pre-write
+        /// values for those few hundred milliseconds is exactly the flicker that made a successful
+        /// write look like nothing had happened, so the in-progress state is shown instead.
+        var supersedesTagContents: Bool {
+            switch self {
+            case .idle, .preparingWrite: return false
+            case .reading, .writing: return true
+            }
+        }
+    }
+
+    /// What auto-write is doing, in one value the view can render without knowing the mechanism.
+    enum AutoWriteState: Equatable {
+        /// The user turned it off. Only ⇧⌘W writes.
+        case off
+        /// The form cannot produce a record, so there is nothing to arm with.
+        case blocked(String)
+        /// A read or write is in flight.
+        case busy(String)
+        /// No tag on the reader, and the next one to arrive will be written.
+        case armed
+        /// A tag is on the reader that this arming has already dealt with — it was written, it was
+        /// already sitting there when Write mode was entered, or its write failed. It will not be
+        /// written again until it is lifted and presented anew.
+        case handled
     }
 
     /// Which half of the screen is showing.
@@ -303,7 +364,15 @@ final class TagViewModel: ObservableObject {
     /// ``draft``, ``prefill``, ``writeOutcome``) already lives here, so mode belongs with it.
     /// Switching modes therefore discards nothing in either direction: Write → Read → Write finds
     /// the composed form untouched, Read → Write → Read finds the decoded record untouched.
-    @Published var mode: TagMode = .read
+    @Published var mode: TagMode = .read {
+        didSet {
+            guard mode != oldValue else { return }
+            // Arriving in Write mode with a tag already sitting on the antenna is not a
+            // presentation gesture, and auto-writing it would be a write the user never asked
+            // for. Consume that UID here so auto-write can only ever fire on a genuine arrival.
+            if mode == .write { consumeAutoWriteArming() }
+        }
+    }
 
     @Published private(set) var activity: Activity = .idle
 
@@ -316,12 +385,17 @@ final class TagViewModel: ObservableObject {
     ///
     /// It is still replaced — not accumulated — the moment a *different* tag arrives, so nothing
     /// on screen ever describes a tag other than the one in hand while a tag is in hand. Use
-    /// ``lastReadIsLive`` to tell the two apart.
+    /// ``lastReadIsLive`` to tell the two apart; the shared form uses it to add the quiet "not on
+    /// the reader" note to the Tag ID row rather than swapping in a separate panel.
     @Published private(set) var lastRead: TagReadResult?
     /// Why the last read failed. Distinct from "no tag" — this means a tag was there and would
     /// not open.
     @Published private(set) var readFailure: String?
     @Published private(set) var writeOutcome: WriteOutcome?
+
+    /// Whether the record on screen after the last successful write actually came off the card.
+    /// Non-nil only alongside ``writeOutcome`` `== .succeeded`.
+    @Published private(set) var readback: PostWriteReadback?
 
     /// The pending confirmation. Non-nil presents the write sheet.
     @Published var pendingPlan: WritePlan?
@@ -401,6 +475,64 @@ final class TagViewModel: ObservableObject {
     /// read stays failed instead of retrying in a loop against a tag that will not open.
     private var autoReadUID: [UInt8]?
 
+    // MARK: Auto-write
+
+    /// Write mode writes a tag the moment it is presented, with no confirmation sheet.
+    ///
+    /// This is the tool owner's explicit, informed instruction, and it is how the Windows app's
+    /// `AutoWrite` behaves (`MainForm.cs:276-279`). The reasoning it rests on: in Write mode the
+    /// user has *already* composed exactly what they want written, so putting a tag on the reader
+    /// **is** the deliberate act — the sheet was asking them to confirm a decision they had
+    /// already made, one tag at a time, through a batch.
+    ///
+    /// Three things keep it from being a hazard, and all three are structural rather than advisory:
+    /// it only exists in Write mode (``autoWriteIfNeeded(card:allowTrailerWrite:)`` returns
+    /// immediately otherwise, so **Read mode can never write**); it fires at most once per UID per
+    /// arrival (see ``autoWriteHandledUID``); and a write that would rewrite a sector trailer still
+    /// goes through the confirmation sheet unless the persistent advanced opt-in is already on.
+    ///
+    /// Defaults to on, because that is what was asked for. The off switch is a toggle in Write
+    /// mode itself, not a preference pane.
+    @Published var autoWriteEnabled: Bool {
+        didSet {
+            guard autoWriteEnabled != oldValue else { return }
+            defaults.set(autoWriteEnabled, forKey: StorageKeys.autoWrite)
+            autoWriteSkipped = nil
+            // Flipping the switch on is not a presentation gesture either: a tag already sitting
+            // on the reader must not be written by the act of enabling auto-write.
+            if autoWriteEnabled { consumeAutoWriteArming() }
+        }
+    }
+
+    /// The UID auto-write has already dealt with.
+    ///
+    /// Exactly parallel to ``autoReadUID``, and the whole of the "write once per tag" rule. It is
+    /// set **before** the write is started, never after, so nothing that happens during the write —
+    /// a republished card identity, a second `onChange`, a re-entrant task — can produce a second
+    /// write. It is cleared only by ``cardChanged(to:)`` seeing a *different* UID or an empty
+    /// reader, which is precisely the definition of an arrival.
+    ///
+    /// It is also set deliberately, without writing anything, when Write mode is entered or the
+    /// toggle is switched on while a tag is already present — see ``consumeAutoWriteArming()``.
+    private var autoWriteHandledUID: [UInt8]?
+
+    /// Why the last presentation did not result in a write. Cleared on the next arrival.
+    @Published private(set) var autoWriteSkipped: String?
+
+    /// What auto-write will do next, for the armed-state indicator.
+    ///
+    /// Reads `monitor.state`, which the model does not observe — every view that renders this also
+    /// observes the monitor, so it re-evaluates when the reader changes. Same arrangement as
+    /// ``canWrite``.
+    var autoWriteState: AutoWriteState {
+        guard mode == .write else { return .off }
+        guard autoWriteEnabled else { return .off }
+        if activity.isRunning { return .busy(activity.label) }
+        if let issue = draft.validationIssues.first { return .blocked(issue) }
+        guard let card = monitor.state.card, card.isUsable else { return .armed }
+        return autoWriteHandledUID == card.uid ? .handled : .armed
+    }
+
     private unowned let monitor: ReaderMonitor
     private let toasts: ToastCenter
     private let defaults: UserDefaults
@@ -409,6 +541,7 @@ final class TagViewModel: ObservableObject {
     /// collide with the Windows registry values.
     enum StorageKeys {
         static let recentColors = "K2RecentTagColors"
+        static let autoWrite = "K2AutoWriteOnPresentation"
     }
 
     init(monitor: ReaderMonitor, toasts: ToastCenter, defaults: UserDefaults = .standard) {
@@ -416,6 +549,9 @@ final class TagViewModel: ObservableObject {
         self.toasts = toasts
         self.defaults = defaults
         self.recentColors = Self.sanitisedColors(defaults.stringArray(forKey: StorageKeys.recentColors) ?? [])
+        // Absent means never chosen, which is on — `bool(forKey:)` alone would silently default it
+        // off for every existing install.
+        self.autoWriteEnabled = defaults.object(forKey: StorageKeys.autoWrite) as? Bool ?? true
     }
 
     // MARK: Derived state
@@ -430,10 +566,6 @@ final class TagViewModel: ObservableObject {
         guard let lastRead else { return false }
         return monitor.state.card?.uid == lastRead.uid
     }
-
-    /// The last read, when its tag is no longer on the reader — i.e. the record Read mode keeps
-    /// showing instead of falling back to its empty state. Nil while the tag is still present.
-    var retainedRead: TagReadResult? { lastReadIsLive ? nil : lastRead }
 
     var canRead: Bool {
         monitor.state.card?.isUsable == true && !activity.isRunning
@@ -523,12 +655,19 @@ final class TagViewModel: ObservableObject {
         pendingPlan = nil
         // A different tag — or an empty reader — re-arms the automatic read.
         if autoReadUID != identity?.uid { autoReadUID = nil }
+        // …and, identically, re-arms auto-write. This is the *only* place arming is granted, and
+        // it requires the UID to have actually changed, which is why auto-write cannot fire twice
+        // for one tag and cannot fire for a tag that was already there.
+        if autoWriteHandledUID != identity?.uid {
+            autoWriteHandledUID = nil
+            autoWriteSkipped = nil
+        }
 
         guard let identity else {
-            // The tag was lifted. The decoded record stays on screen; only the state that
-            // describes a live attempt against a tag that is no longer there goes.
+            // The tag was lifted. The decoded record stays on screen; so does the result of the
+            // last write — both are knowledge, and lifting the tag does not unlearn either. Only
+            // state describing a live attempt against a tag that is no longer there goes.
             readFailure = nil
-            writeOutcome = nil
             return
         }
         // Putting the *same* tag back returns to the live state with nothing reloaded: the record
@@ -537,6 +676,18 @@ final class TagViewModel: ObservableObject {
         lastRead = nil
         readFailure = nil
         writeOutcome = nil
+        readback = nil
+    }
+
+    /// Marks the tag currently on the reader as already handled by auto-write, without writing it.
+    ///
+    /// The distinction between "a tag is present" and "a tag was presented" has no hardware
+    /// signal behind it, so it has to be held in state. This is that state: entering Write mode,
+    /// or switching auto-write on, spends the current tag's arming so the next write needs a real
+    /// arrival — either the reader going empty and filling again, or a different UID appearing.
+    private func consumeAutoWriteArming() {
+        guard let uid = monitor.state.card?.uid else { return }
+        autoWriteHandledUID = uid
     }
 
     /// Forgets the retained record, putting Read mode back to "Place a Tag on the Reader".
@@ -547,6 +698,8 @@ final class TagViewModel: ObservableObject {
     func clearRetainedRead() {
         lastRead = nil
         readFailure = nil
+        writeOutcome = nil
+        readback = nil
         // Whatever is put on the reader next — including this same tag — is read from scratch.
         autoReadUID = nil
     }
@@ -560,8 +713,9 @@ final class TagViewModel: ObservableObject {
     /// preference that defaulted to off, which made the screen's whole purpose opt-in; that
     /// preference is gone.
     ///
-    /// Write mode is pointedly excluded. Nothing about presenting a tag may start a write or open
-    /// the confirmation sheet — D-006 does not bend.
+    /// Write mode is excluded, and reading is all this does in either case: presenting a tag in
+    /// Write mode is handled by ``autoWriteIfNeeded(card:allowTrailerWrite:)``, and no path from
+    /// here can reach a write.
     func autoReadIfNeeded(card: CardIdentity?) async {
         guard mode == .read else { return }
         guard let card, card.isUsable else { return }
@@ -582,10 +736,11 @@ final class TagViewModel: ObservableObject {
                 guard identity.isUsable else { throw TagError.unsupportedCard(identity.type) }
                 return try TagService(session: session).readTag()
             }
-            lastRead = result
-            readUID = result.uid
-            autoReadUID = result.uid
+            // A read the user asked for supersedes the last write's result panel; the post-write
+            // read-back deliberately does *not* go through here, precisely so it does not.
             writeOutcome = nil
+            readback = nil
+            await adopt(result)
             switch result.condition {
             case .blank:
                 toasts.info("Empty tag")
@@ -594,13 +749,26 @@ final class TagViewModel: ObservableObject {
             case .unrecognisedPayload:
                 toasts.warning("Unknown or empty tag")
             }
-            if let record = result.record { rememberColor(record.rgbHex) }
-            await rememberForWriting(result)
         } catch {
             lastRead = nil
             readFailure = error.localizedDescription
             toasts.error("Error reading tag — \(error.localizedDescription)")
         }
+    }
+
+    /// Installs a read as the record on screen, whatever produced it.
+    ///
+    /// The one place `lastRead` is set from a successful read, so the read UID bookkeeping, the
+    /// recent-colour list and the write-form prefill cannot drift apart depending on which caller
+    /// got there. `autoReadUID` is set here too: a record that has just been read must not trigger
+    /// the automatic read for the same tag a moment later.
+    private func adopt(_ result: TagReadResult) async {
+        lastRead = result
+        readUID = result.uid
+        autoReadUID = result.uid
+        readFailure = nil
+        if let record = result.record { rememberColor(record.rgbHex) }
+        await rememberForWriting(result)
     }
 
     /// Records a successful read as the write form's prefill, and adopts it when the form has
@@ -712,37 +880,207 @@ final class TagViewModel: ObservableObject {
         }
     }
 
-    /// Step 2 of 2. Only ever called from the confirmation sheet's Write button.
+    /// Step 2 of 2. Called from the confirmation sheet's Write button, and from auto-write.
+    ///
+    /// ## Why this ends in a read
+    ///
+    /// The defect this method used to carry: it wrote, kept the record `prepareWrite` had read
+    /// **before** the write, and then called `read()` — which returned instantly, because
+    /// `activity` was still `.writing` and `read()` guards on exactly that. Even if it had run, it
+    /// clears `writeOutcome`, so the success panel would have been destroyed by its own refresh.
+    /// The net effect was a screen that, after a perfectly good write, kept showing the tag's
+    /// *previous* contents with no confirmation of any kind — reported three times as "the
+    /// information didn't actually get written". It always had.
+    ///
+    /// The record is therefore re-read from the card, inside the **same** `withCard` session as
+    /// the write. One session, so there is no window in which the tag can be lifted between the
+    /// write and its confirmation, and no reconnect to fail. It is a real read off the tag, not a
+    /// record synthesised from `plan.record`: reading back is the only thing that proves the bytes
+    /// landed, and asserting a write the app has not seen is the failure mode being fixed.
+    ///
+    /// `TagService.writeTag` does verify blocks 4–6 internally, but `verifyRecord` compares and
+    /// discards — it returns `Void` and produces no `TagReadResult` to reuse — so this is the read
+    /// that produces one. It costs one extra authenticate plus six block reads on a session that
+    /// is already open.
     func commitWrite(_ plan: WritePlan) async {
         guard !activity.isRunning else { return }
         activity = .writing
         pendingPlan = nil
         defer { activity = .idle }
 
+        // Whatever happens next, the record on screen was read before this write and no longer
+        // describes the tag. It goes now, not after the round trip — `Activity.writing` renders
+        // the in-progress state in its place, so the stale values are never shown for an instant.
+        invalidateRead(of: plan.uid)
+
         do {
-            let summary = try await monitor.withCard { session, identity in
+            let (summary, readback) = try await monitor.withCard { session, identity
+                -> (WriteSummary, Result<TagReadResult, Error>) in
                 // A tag swapped between confirmation and commit must not inherit the
                 // confirmation. This is the one check that makes the diff meaningful.
                 guard identity.uid == plan.uid else {
                     throw WriteAbort.tagChanged(expected: plan.uid, found: identity.uid)
                 }
-                let result = try TagService(session: session)
-                    .writeTag(record: plan.record, printerType: plan.printerTypeString)
-                return WriteSummary(result)
+                let service = try TagService(session: session)
+                let result = try service.writeTag(record: plan.record,
+                                                  printerType: plan.printerTypeString)
+                // Same session, immediately after the write. A failure here is *not* a write
+                // failure and must never be reported as one, so it is captured rather than thrown.
+                return (WriteSummary(result, plan: plan), Result { try service.readTag() })
             }
+
             writeOutcome = .succeeded(summary)
             rememberColor(plan.record.rgbHex)
-            toasts.success("Data written to tag")
-            // Re-read so the panel shows what is actually on the tag, not what we intended.
-            await read()
+            autoWriteSkipped = nil
+
+            switch readback {
+            case let .success(fresh):
+                await adopt(fresh)
+                self.readback = .confirmed
+                toasts.success("Written to tag \(summary.uidSpaced) — "
+                               + "#\(plan.record.rgbHex), serial \(plan.record.serialNumber)")
+            case let .failure(error):
+                self.readback = .unavailable(error.localizedDescription)
+                // The write reported success and was verified block-by-block by `TagService`.
+                // Only the confirming read failed, so this is a warning about the *display*, not
+                // about the tag.
+                toasts.warning("Written to tag \(summary.uidSpaced), but it could not be read "
+                               + "back — \(error.localizedDescription)")
+            }
         } catch {
             writeOutcome = .failed(error.localizedDescription)
+            readback = nil
+            autoWriteSkipped = error.localizedDescription
             toasts.error("Write failed — \(error.localizedDescription)")
+        }
+    }
+
+    /// Drops the retained read for one tag, because something has just changed that tag.
+    ///
+    /// `readUID` is deliberately left alone: it is the identity bookkeeping that stops
+    /// ``cardChanged(to:)`` from treating the monitor's post-operation republish as a new tag.
+    /// `autoReadUID` **is** cleared, so that if the read-back fails, switching to Read mode reads
+    /// the tag properly instead of finding it already "read".
+    private func invalidateRead(of uid: [UInt8]) {
+        if lastRead?.uid == uid { lastRead = nil }
+        if autoReadUID == uid { autoReadUID = nil }
+        readFailure = nil
+        readback = nil
+    }
+
+    /// Tries the post-write read again, for the "Retry" in the success panel.
+    ///
+    /// Only ever reads. A write cannot happen from here, however many times it is pressed.
+    func retryReadback() async {
+        guard case .unavailable = readback,
+              case let .succeeded(summary)? = writeOutcome,
+              !activity.isRunning else { return }
+        activity = .reading
+        defer { activity = .idle }
+
+        do {
+            let fresh = try await monitor.withCard { session, identity in
+                guard identity.uid == summary.uid else {
+                    throw WriteAbort.tagChanged(expected: summary.uid, found: identity.uid)
+                }
+                guard identity.isUsable else { throw TagError.unsupportedCard(identity.type) }
+                return try TagService(session: session).readTag()
+            }
+            await adopt(fresh)
+            readback = .confirmed
+            toasts.success("Tag \(fresh.uid.hexStringSpaced) read back — "
+                           + "the values below are what is on it")
+        } catch {
+            readback = .unavailable(error.localizedDescription)
+            toasts.error("Still could not read the tag back — \(error.localizedDescription)")
         }
     }
 
     func cancelPendingWrite() {
         pendingPlan = nil
+    }
+
+    // MARK: Auto-write
+
+    /// Writes the composed record the moment a supported tag is presented, in Write mode only.
+    ///
+    /// Called from the two card-*arrival* signals in ``TagView`` and from nowhere else — not from
+    /// the mode change, not from the view's `.task`. That is deliberate and is half of why it
+    /// cannot fire on entering Write mode with a tag already on the reader; the other half is
+    /// ``consumeAutoWriteArming()``, which spends that tag's arming when the mode changes.
+    ///
+    /// - Parameter allowTrailerWrite: `AppSettings.advancedTagOperations`. Passed in rather than
+    ///   held, so this model still owns no preferences. A blank tag needs its sector-1 trailer
+    ///   rewritten, which is irreversible; auto-write replaces the *sheet*, not that opt-in, so
+    ///   with the opt-in off a blank tag raises the confirmation sheet instead of writing.
+    func autoWriteIfNeeded(card: CardIdentity?, allowTrailerWrite: Bool) async {
+        // Read mode can never write. First line, no exceptions, no other caller.
+        guard mode == .write else { return }
+        guard autoWriteEnabled else { return }
+        guard let card, card.isUsable else { return }
+        guard autoWriteHandledUID != card.uid else { return }
+        guard !activity.isRunning, pendingPlan == nil else { return }
+
+        // Spent *before* the first `await`. Nothing that happens from here on — a republished
+        // identity, a second `onChange`, two overlapping tasks — can produce a second write for
+        // this tag, and the arming is spent whether the attempt succeeds or fails.
+        autoWriteHandledUID = card.uid
+        autoWriteSkipped = nil
+
+        guard draft.isValid else {
+            let issue = draft.validationIssues.joined(separator: " ")
+            autoWriteSkipped = issue
+            toasts.warning("Not written — \(issue)")
+            return
+        }
+        await autoWrite(card: card, allowTrailerWrite: allowTrailerWrite)
+    }
+
+    private func autoWrite(card: CardIdentity, allowTrailerWrite: Bool) async {
+        let record: SpoolRecord
+        do { record = try draft.makeRecord() }
+        catch {
+            autoWriteSkipped = error.localizedDescription
+            toasts.error(error.localizedDescription)
+            return
+        }
+
+        // Read-before-write survives intact: the diff still exists, it is simply not always shown.
+        activity = .preparingWrite
+        let current: TagReadResult
+        do {
+            current = try await monitor.withCard { session, identity in
+                guard identity.uid == card.uid else {
+                    throw WriteAbort.tagChanged(expected: card.uid, found: identity.uid)
+                }
+                guard identity.isUsable else { throw TagError.unsupportedCard(identity.type) }
+                return try TagService(session: session).readTag()
+            }
+        } catch {
+            activity = .idle
+            autoWriteSkipped = error.localizedDescription
+            toasts.error("Could not read the tag before writing — \(error.localizedDescription)")
+            return
+        }
+        lastRead = current
+        readUID = current.uid
+        autoReadUID = current.uid
+        let plan = Self.makePlan(current: current,
+                                 record: record,
+                                 materialLabel: draft.materialLabel,
+                                 printerTypeString: draft.printerTypeString)
+        // Reset before `commitWrite`, which guards on `activity.isRunning`. No `await` in between,
+        // so nothing can slip into the gap on the main actor.
+        activity = .idle
+
+        guard !plan.requiresTrailerWrite || allowTrailerWrite else {
+            pendingPlan = plan
+            autoWriteSkipped = "This tag is blank, so programming it rewrites its sector 1 keys."
+            toasts.warning("This tag is blank — rewriting its sector 1 keys needs your "
+                           + "confirmation, so auto-write stopped here.")
+            return
+        }
+        await commitWrite(plan)
     }
 
     // MARK: Recently used colours
@@ -852,8 +1190,11 @@ enum WriteAbort: Error, LocalizedError {
 // MARK: - Backup rendering
 
 extension WriteSummary {
-    init(_ result: TagWriteResult) {
+    init(_ result: TagWriteResult, plan: WritePlan) {
         self.uid = result.uid
+        self.record = plan.record
+        self.materialLabel = plan.materialLabel
+        self.printerTypeString = plan.printerTypeString
         self.wasAlreadyProgrammed = result.wasAlreadyProgrammed
         self.wroteTrailer = result.wroteTrailer
         self.wroteSector2 = result.wroteSector2

@@ -164,19 +164,17 @@ final class ColorNameCache: ObservableObject {
     }
 }
 
-// MARK: - The control
+// MARK: - The field
 
-/// Colour selection as *swatches first*, with the full system picker behind "Other…".
+/// The colour row of the shared tag form: a swatch, its hex and its name.
 ///
-/// The Windows app offers only a `ColorDialog` (`MainForm.cs:698-712`), and the straight port of
-/// that — a bare `ColorPicker` — makes picking "the red I always use" a trip through a colour
-/// wheel. This puts the colours that are actually plausible for a spool one click away, in
-/// priority order: the filament's catalogue colour, the current colour if it is not otherwise on
-/// offer, what this user has recently read or written, then Creality's own six RFID filament
-/// colours. The full panel is still there, unchanged, as the last row.
-struct FilamentColorControl: View {
+/// Editable, it is a button that opens ``FilamentPalettePopover``. Read-only, it is the same
+/// swatch and the same text with nothing to press — the two modes are deliberately the same shape
+/// so the form does not change geometry when the mode switch is flipped.
+struct FilamentColorField: View {
 
     @Binding var color: Color
+    var isEditable: Bool
     /// The selected filament's own colour, when the database carries a real one.
     var catalogue: PaletteSwatch?
     /// Most recent first, already de-duplicated and capped by ``TagViewModel``.
@@ -184,6 +182,86 @@ struct FilamentColorControl: View {
     var creality: [PaletteSwatch] = PaletteSwatch.creality
 
     @ObservedObject private var nameCache = ColorNameCache.shared
+    @State private var isShowingPalette = false
+
+    private var hex: String { color.rgb8.hexString }
+    private var name: String? { nameCache.name(forHex: hex) }
+
+    var body: some View {
+        Group {
+            if isEditable {
+                Button {
+                    isShowingPalette = true
+                } label: {
+                    HStack(spacing: Theme.Spacing.s) {
+                        summary
+                        Image(systemName: "chevron.down")
+                            .imageScale(.small)
+                            .foregroundStyle(Theme.secondaryLabel)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+                .help("Choose a filament colour, or open the colour wheel under Custom…")
+                .accessibilityLabel("Colour, \(spokenValue)")
+                .accessibilityHint("Opens the colour palette")
+                .accessibilityAddTraits(.isButton)
+                .popover(isPresented: $isShowingPalette, arrowEdge: .bottom) {
+                    FilamentPalettePopover(color: $color,
+                                           catalogue: catalogue,
+                                           recents: recents,
+                                           creality: creality)
+                }
+            } else {
+                summary
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Colour, \(spokenValue)")
+            }
+        }
+        .task(id: hex) { await nameCache.resolve([hex]) }
+    }
+
+    private var summary: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            ColorSwatch(color: color, hex: hex)
+                .accessibilityHidden(true)
+            if let name {
+                Text(name)
+                    .font(.callout)
+                    .foregroundStyle(Theme.secondaryLabel)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    /// Never the swatch alone: the hex is always spoken, and the name when one is known.
+    private var spokenValue: String {
+        guard let name else { return "hex \(hex)" }
+        return "\(name), hex \(hex)"
+    }
+}
+
+// MARK: - The palette
+
+/// Colour selection as *swatches first*, with the full system picker one level deeper.
+///
+/// The Windows app offers only a `ColorDialog` (`MainForm.cs:698-712`), and the straight port of
+/// that — a bare `ColorPicker` — makes picking "the red I always use" a trip through a colour
+/// wheel. This puts the colours that are actually plausible for a spool one click away, in
+/// priority order: the filament's catalogue colour, the current colour if it is not otherwise on
+/// offer, what this user has recently read or written, then Creality's own six RFID filament
+/// colours. The colour wheel is still there, unchanged, behind the final `Custom…` row — one level
+/// down rather than beside the swatches, so the common case is not competing with the rare one.
+struct FilamentPalettePopover: View {
+
+    @Binding var color: Color
+    var catalogue: PaletteSwatch?
+    var recents: [PaletteSwatch]
+    var creality: [PaletteSwatch] = PaletteSwatch.creality
+
+    @ObservedObject private var nameCache = ColorNameCache.shared
+    @Environment(\.dismiss) private var dismiss
 
     /// The draft colour as the bytes that would be written — via `rgb8`, so the comparison against
     /// a swatch is made on the same sRGB quantisation the tag receives.
@@ -215,33 +293,22 @@ struct FilamentColorControl: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-            HStack(spacing: Theme.Spacing.s) {
-                Text("Colour")
-                    .font(.callout)
-                    .foregroundStyle(Theme.secondaryLabel)
-                Spacer(minLength: Theme.Spacing.s)
-                // The escape hatch, and exactly the control that used to be the only one here.
-                ColorPicker("Other…", selection: $color, supportsOpacity: false)
-                    .help("Opens the standard macOS colour panel for any colour at all")
-            }
-
+        VStack(alignment: .leading, spacing: Theme.Spacing.m) {
             ForEach(groups, id: \.source) { group in
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     Text(group.source.caption)
                         .font(.caption)
                         .foregroundStyle(Theme.tertiaryLabel)
                     // A plain row, not a grid. Every group is small and bounded — one catalogue
-                    // colour, one current, at most eight recents, six Creality — and 8 × 30 pt
-                    // still fits inside the card at the window's minimum width, so nothing ever
-                    // needs to wrap. An adaptive grid would spread the swatches across the full
-                    // card width instead of keeping them together.
+                    // colour, one current, at most eight recents, six Creality — so nothing ever
+                    // needs to wrap.
                     HStack(spacing: Theme.Spacing.xs) {
                         ForEach(group.swatches) { swatch in
                             SwatchButton(swatch: swatch,
                                          name: swatch.name ?? nameCache.name(forHex: swatch.hex),
                                          isSelected: swatch.hex == currentHex) {
                                 color = swatch.color
+                                dismiss()
                             }
                         }
                     }
@@ -249,7 +316,18 @@ struct FilamentColorControl: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel(group.source.caption)
             }
+
+            Divider()
+
+            // The escape hatch: the system colour panel — wheel, sliders, eyedropper — exactly the
+            // control that used to sit on the main form. It stays open behind the popover, so the
+            // popover is not dismissed when it is used.
+            ColorPicker("Custom…", selection: $color, supportsOpacity: false)
+                .help("Opens the macOS colour wheel for any colour at all")
+                .accessibilityHint("Opens the system colour wheel")
         }
+        .padding(Theme.Spacing.l)
+        .frame(minWidth: 260)
         .task(id: lookupHexes.joined()) {
             await nameCache.resolve(lookupHexes)
         }

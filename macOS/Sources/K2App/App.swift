@@ -69,11 +69,12 @@ struct K2RFIDApp: App {
         .defaultSize(width: 680, height: 640)
         .keyboardShortcut("m", modifiers: .command)
 
-        // §8.1: "This is the single most important divergence. Settings must be ⌘, and must not
-        // have a Close button."
-        Settings {
-            SettingsPane(settings: env.settings, monitor: env.monitor)
-        }
+        // There is deliberately no `Settings` scene. §8.1 required that *if* there are app
+        // preferences they must be the ⌘, scene rather than a modal dialog — and there are now no
+        // app preferences left to put there. The pane's two switches moved next to what they
+        // affect (see `ReaderPane`), and its reader diagnostics became a sidebar destination.
+        // Omitting the scene is also what removes "Settings…" from the app menu, so ⌘, no longer
+        // advertises a window that does not exist.
     }
 }
 

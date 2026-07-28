@@ -13,20 +13,27 @@ import K2Core
 ///
 /// The Windows sidebar's items open **modal dialogs**; §8.1 says the browsing screens should switch
 /// the detail column instead, and that is what `.materials` and `.printers` do.
+/// The `Settings` destination is deliberately absent, and so is the `Settings` scene that used to
+/// back it. What was in it: one tab of prose describing non-configurable behaviour, and two
+/// switches. `advancedTagOperations` now sits next to the operations it gates (the Auto-Write card
+/// and the write confirmation sheet) and still defaults to off; `showKeyMaterial` moved to the new
+/// Reader screen, which is where its effects are read. Nothing was left behind as a dead
+/// preference — the mistake this project already corrected once, when `AutoRead`/`AutoWrite`
+/// lingered in the pane after being superseded.
 enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     case tag
+    case reader
     case materials
     case printers
-    case settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .tag: return "Tag"
+        case .reader: return "Reader"
         case .materials: return "Materials"
         case .printers: return "Printers"
-        case .settings: return "Settings"
         }
     }
 
@@ -34,9 +41,9 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     var symbol: String {
         switch self {
         case .tag: return "tag"
+        case .reader: return "wave.3.right"
         case .materials: return "square.stack.3d.up"
         case .printers: return "printer"
-        case .settings: return "gearshape"
         }
     }
 
@@ -46,15 +53,13 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     enum Group: String, CaseIterable, Identifiable {
         case rfid = "RFID"
         case database = "Printer Database"
-        case app = "App"
 
         var id: String { rawValue }
 
         var items: [SidebarItem] {
             switch self {
-            case .rfid: return [.tag]
+            case .rfid: return [.tag, .reader]
             case .database: return [.materials, .printers]
-            case .app: return [.settings]
             }
         }
     }
@@ -62,9 +67,9 @@ enum SidebarItem: String, CaseIterable, Identifiable, Hashable {
     var help: String {
         switch self {
         case .tag: return "Read and write spool tags"
+        case .reader: return "Reader hardware, the tag on it, and diagnostics"
         case .materials: return "Browse and edit the filament catalogue"
         case .printers: return "Manage printer databases"
-        case .settings: return "App preferences (also ⌘,)"
         }
     }
 }
@@ -125,13 +130,12 @@ struct RootView: View {
         switch selection {
         case .tag:
             TagView(monitor: env.monitor, model: env.tagModel, settings: env.settings)
+        case .reader:
+            ReaderPane(settings: env.settings, monitor: env.monitor)
         case .materials:
             MaterialsView(model: env.materialsModel)
         case .printers:
             PrintersView(model: env.printerModel)
-        case .settings:
-            SettingsPane(settings: env.settings, monitor: env.monitor)
-                .navigationTitle("Settings")
         }
     }
 }
