@@ -174,6 +174,18 @@ just means no beep, the device still works):
 - **Too loud / too quiet?** Adjust the amplitude arguments in `beepOk()` /
   `beepFail()`, or `EXAMPLE_VOICE_VOLUME` in `es8311.h`.
 
+
+## 7. STL Case
+/STL/
+TOP.stl - Top Cover
+BASE.stl - Bottom to house RC552, ESP32S3 and SPEAKER
+BASE_ONOFFSW.stl - Bottom to house RC552, ESP23S3, Speaker and 1000MAH Battery with hole for 12mm switch.
+
+4 - M3x4x4 heat inserts
+4 - M3x4 hext bolts
+1 - 12mm latching switch
+1 - 1000mah Lipo Battery
+
 ---
 
 ## What changed vs. the original
