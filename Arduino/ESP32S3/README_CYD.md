@@ -181,6 +181,7 @@ TOP.stl - Top Cover
 BASE.stl - Bottom to house RC552, ESP32S3 and SPEAKER
 BASE_ONOFFSW.stl - Bottom to house RC552, ESP23S3, Speaker and 1000MAH Battery with hole for 12mm switch.
 
+1 - ESP32-S3 (FNK0104 Model) this model has touch and battery maint circuitry.
 4 - M3x4x4 heat inserts
 4 - M3x4 hext bolts
 1 - 12mm latching switch
