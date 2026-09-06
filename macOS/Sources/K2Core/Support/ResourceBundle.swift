@@ -25,10 +25,17 @@ public enum K2CoreResources {
     /// Anchors `Bundle(for:)` to this module rather than the main executable.
     private final class BundleToken {}
 
-    /// The resource bundle, or `nil` if it is genuinely absent.
-    public static let bundle: Bundle? = locate()
+    /// Resolved once. The candidate list is kept so a "resource missing" error can say where it
+    /// looked — a bare "not found" is exactly what made the original launch crash hard to diagnose.
+    private static let resolution: (bundle: Bundle?, searched: [URL]) = locate()
 
-    private static func locate() -> Bundle? {
+    /// The resource bundle, or `nil` if it is genuinely absent.
+    public static var bundle: Bundle? { resolution.bundle }
+
+    /// Every location the resolver tried, in order.
+    public static var searchedPaths: [String] { resolution.searched.map(\.path) }
+
+    private static func locate() -> (bundle: Bundle?, searched: [URL]) {
         var candidates: [URL] = []
 
         // 1. Alongside this module's own resources. Correct when K2Core is a framework, and when
@@ -59,15 +66,16 @@ public enum K2CoreResources {
         }
 
         for url in candidates {
-            if let bundle = Bundle(url: url) { return bundle }
+            if let bundle = Bundle(url: url) { return (bundle, candidates) }
         }
-        return nil
+        return (nil, candidates)
     }
 
-    /// Where the resolver looked, for diagnostics. Useful in an error message, since "resource
-    /// missing" is otherwise impossible to act on.
+    /// A diagnostic that names every path tried, so "resource missing" is something a person can
+    /// act on rather than a dead end.
     public static var searchedDescription: String {
-        bundleName + " not found in the app bundle"
+        bundleName + " not found. Looked in:\n"
+            + searchedPaths.map { "  " + $0 }.joined(separator: "\n")
     }
 
     /// Finds a resource, or `nil`. Never traps.

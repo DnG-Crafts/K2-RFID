@@ -87,12 +87,9 @@ for bundle in "${BIN_DIR}"/*.bundle; do
 done
 shopt -u nullglob
 
-# The material-database seeds. `BundledMaterialSeed` looks for `<family>.json` in K2Core's own
-# resource bundle and otherwise falls back to the repository's `db/` directory — a path that does
-# not exist inside a shipped .app, which would leave the write form with no filament catalogue.
-# The proper fix is to list `db/*.json` in K2Core's resources, but Package.swift is out of scope
-# for this workstream, so they are dropped into the same bundle `Bundle.module` resolves to.
-# See the TODO on `BundledMaterialSeed.seedURL`.
+# The material-database seeds. `BundledMaterialSeed` resolves `<family>.json` through
+# `K2CoreResources`, which looks only inside the app's own resource bundle — there is no
+# source-tree fallback any more, so if the seeds are not in the bundle the catalogue is empty.
 K2CORE_BUNDLE="${CONTENTS}/Resources/${APP_NAME}_K2Core.bundle"
 # db/{k1,k2,hi}.json are declared resources of the K2Core target, so SwiftPM builds them into the
 # resource bundle and the copy that used to happen here is gone. That copy was what let the
@@ -242,10 +239,21 @@ done
 # the same; on the build machine those paths exist, so the app loads resources out of the source
 # tree and appears to work while being broken on every other Mac. K2Core resolves resources through
 # K2CoreResources instead — this check is what stops that regressing.
-leaked="$(strings "${CONTENTS}/MacOS/${APP_NAME}" 2>/dev/null | grep -c "^/Users/" || true)"
-if [[ "${leaked}" -gt 0 ]]; then
-    echo "make-app.sh: the binary contains ${leaked} absolute /Users path(s) — it would read resources from a developer's machine:" >&2
-    strings "${CONTENTS}/MacOS/${APP_NAME}" 2>/dev/null | grep "^/Users/" | head -5 | sed 's/^/    /' >&2
+#
+# This guard must fail CLOSED. An earlier version piped `strings` straight into `grep -c`, so a
+# failed `strings` produced empty input, `grep -c` printed 0, and the check passed silently.
+if ! symbols="$(strings "${CONTENTS}/MacOS/${APP_NAME}")"; then
+    echo "make-app.sh: could not scan the binary for leaked paths (strings failed); refusing to guess" >&2
+    exit 1
+fi
+# Two patterns: the concrete build root is the path that actually leaks, and the generic
+# home-directory prefixes catch a developer homed somewhere other than /Users (CI runners,
+# Linux-style layouts). Neither is anchored to a line start, so an embedded path is caught too.
+leaks="$( { printf '%s\n' "${symbols}" | grep -F "${PACKAGE_DIR}";
+            printf '%s\n' "${symbols}" | grep -E '/(Users|home)/[^/ ]+/'; } | sort -u || true )"
+if [[ -n "${leaks}" ]]; then
+    echo "make-app.sh: the binary contains absolute developer paths — it would read resources from a developer's machine:" >&2
+    printf '%s\n' "${leaks}" | head -5 | sed 's/^/    /' >&2
     exit 1
 fi
 echo "    no developer paths in the binary"

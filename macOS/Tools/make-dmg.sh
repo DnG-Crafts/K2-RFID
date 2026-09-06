@@ -57,7 +57,20 @@ DMG_PATH="${OUTPUT_DIR}/${APP_NAME}-${VERSION}.dmg"
 # ---------------------------------------------------------------------------- stage
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/k2rfid-dmg.XXXXXXXX")"
-trap 'rm -rf "${STAGE}"' EXIT
+MOUNT_POINT=""
+
+# One idempotent cleanup for every exit path. The verify step below mounts the image, and an
+# interrupt between attach and detach would otherwise leave it mounted with a stale mount point.
+cleanup() {
+    if [[ -n "${MOUNT_POINT}" ]] && mount | grep -q " on ${MOUNT_POINT} "; then
+        hdiutil detach "${MOUNT_POINT}" -quiet -force 2>/dev/null || true
+    fi
+    [[ -n "${MOUNT_POINT}" ]] && rmdir "${MOUNT_POINT}" 2>/dev/null
+    rm -rf "${STAGE}"
+}
+trap cleanup EXIT
+# Turn a signal into a normal exit so the EXIT trap runs exactly once.
+trap 'exit 130' INT TERM
 
 echo "==> Staging"
 cp -R "${APP_BUNDLE}" "${STAGE}/"
@@ -137,7 +150,7 @@ hdiutil verify "${DMG_PATH}" >/dev/null
 # Mount it and confirm the app inside is intact and its signature still validates. Building an
 # image whose contents are broken is easy to do and invisible until a user complains.
 MOUNT_POINT="$(mktemp -d "${TMPDIR:-/tmp}/k2rfid-verify.XXXXXXXX")"
-hdiutil attach "${DMG_PATH}" -mountpoint "${MOUNT_POINT}" -nobrowse -quiet
+hdiutil attach "${DMG_PATH}" -mountpoint "${MOUNT_POINT}" -nobrowse -quiet   # detached by cleanup on any exit
 verify_failed=0
 for required in \
     "${APP_NAME}.app/Contents/MacOS/${APP_NAME}" \
