@@ -64,7 +64,7 @@ public extension PCSCContext {
     /// Connected readers as physical devices rather than raw PC/SC slots.
     ///
     /// This is what a UI should display. Card polling still uses `readerNames()` so every slot is
-    /// checked — see RISKS R-008.
+    /// checked, so a multi-slot reader still detects a card on any of its slots.
     func readerDevices() throws -> [ReaderDevice] {
         ReaderDevice.group(slotNames: try readerNames())
     }

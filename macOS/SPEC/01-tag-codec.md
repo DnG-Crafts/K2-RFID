@@ -78,8 +78,8 @@ No other byte-array or hex-string key literal exists. Same KDF, byte for byte, i
 
 Load `E05E87259A4F` and authenticate **sector 1 / block 4**. If it succeeds, that tag has
 already been programmed by this app family and everything below applies. Try the reversed
-variant only if the first fails — see §11.2 pitfall 2. This single experiment resolves the
-orchestrator's "strong hypothesis" outright.
+variant only if the first fails — see §11.2 pitfall 2. This single experiment settles the
+question outright.
 
 ### Q2. Key type — 0x60 (A) or 0x61 (B)?
 
@@ -1154,7 +1154,7 @@ back to Key B with the same key value**, and log which one succeeded. That is a 
 documented deviation* from `Utils.cs` — it changes no bytes written to the tag, only which
 authenticate APDU is emitted, so it cannot affect payload byte-identity.
 
-**9. Is the probed tag blank or already programmed?** The orchestrator's note records
+**9. Is the probed tag blank or already programmed?** The hardware probe log records
 "All data blocks read as zeros (this is a blank/unwritten tag)", but §0.6 argues sector 1 is
 *unreadable*, not blank — and that its A-and-B-both-non-default state is the signature of
 this app's own first-write path (`MainForm.cs:486-487`). If sector 1 authenticates with

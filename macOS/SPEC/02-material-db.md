@@ -546,8 +546,8 @@ only by `ColorMatcher`, which does a nearest-neighbour lookup in RGB Euclidean s
 `base.colors` (which only ever contains `#ffffff` / `#000000`) is never read by any
 code path. The two meet only in `MainForm.cs:911`, where the *user-picked* colour is
 converted to a human name for the Spoolman `SmAddSpool` call. Full treatment of
-`colors.db` is SPEC-0x (another agent) — this spec only asserts that the material DB
-has no dependency on it and that a macOS port can implement the DB layer without it.
+`colors.db` is covered by [`05-color.md`](05-color.md) — this spec only asserts that the material
+DB has no dependency on it and that a macOS port can implement the DB layer without it.
 
 **There are no other embedded/bundled DB resources.** I grepped `CFS-RFID.csproj` for
 `material_database` and `.json` and found nothing: the repo's `db/k1.json`,

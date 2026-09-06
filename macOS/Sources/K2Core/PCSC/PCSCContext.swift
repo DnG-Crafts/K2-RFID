@@ -70,7 +70,8 @@ public final class PCSCContext {
     /// Connects to the first reader that currently has a card on it.
     ///
     /// The ACR1552 exposes two contactless slots, so scanning all readers rather than
-    /// assuming index 0 is required for reliable detection (see RISKS R-008).
+    /// assuming index 0 is required for reliable detection: an ACR1552 exposes two slots and a
+    /// card appears on only one of them.
     public func connectToAnyCard() throws -> CardSession {
         let names = try readerNames()
         guard !names.isEmpty else { throw PCSCError.noReader }
