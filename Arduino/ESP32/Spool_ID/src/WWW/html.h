@@ -192,9 +192,8 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
     }
   </style>
   <script>
-    var filaments;
     var dbVersion;
-    var jsonDb;
+    let catalog;
     var paramStr;
     const compress = byteArray => {
       const cs = new CompressionStream('gzip');
@@ -203,70 +202,112 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
       writer.close();
       return new Response(cs.readable).arrayBuffer();
     };
-    function sendData() {
-      document.getElementById("message").innerHTML = "<label class=\"msg\">Saving spool settings...</label>";
-      var materialBrand = document.getElementById("materialBrand").value;
-      var materialType = document.getElementById("materialType").value;
-      var materialWeight = document.getElementById("materialWeight").value;
-      var materialColor = document.getElementById("materialColor").value;
-      var postdata = "materialType=" + materialType + "&materialWeight=" + materialWeight + "&materialColor=" + materialColor;
-      localStorage.setItem("materialBrand", materialBrand);
-      localStorage.setItem("materialType", materialType);
-      localStorage.setItem("materialWeight", materialWeight);
-      localStorage.setItem("materialColor", materialColor);
-      var xhr = new XMLHttpRequest();
-      xhr.onreadystatechange = function () {
-        if (this.readyState == 4) {
-          if (this.status == 200) {
-            document.getElementById("message").innerHTML = "<label class=\"msg\">Spool settings saved</label>";
-          } else {
-            document.getElementById("message").innerHTML = "<label class=\"errormsg\">Error: " + this.responseText + "</label>";
-          }
-          setTimeout(function () {
-            document.getElementById("message").innerHTML = "<label class=\"msg\">&nbsp;</label>";
-          }, 5000);
-        }
-      };
-      xhr.open("POST", "/spooldata", true);
-      xhr.setRequestHeader("Content-type", "application/x-www-form-urlencoded");
-      xhr.send(postdata);
-    }
-    function loadFilaments(vendor) {
-      if (vendor == "") { vendor = "Generic"; }
-      const objDb = JSON.parse(jsonDb);
-      filaments = "";
-      for (let i in objDb.result.list) {
-        if (objDb.result.list[i].base.brand == vendor) {
-          filaments += "<option value=\"" + objDb.result.list[i].base.id + "\">" + objDb.result.list[i].base.name + "</option>";
-        }
-      }
-    }
-    function change_types() {
-      var selectedValue = document.getElementById("materialBrand").value;
-      loadFilaments(selectedValue);
-      document.getElementById("types").innerHTML = "<select name=\"materialType\" id=\"materialType\">" + filaments + "</select>";
-    }
-    function loadCache() {
-      if (localStorage.getItem("materialBrand") == null) {
-        loadFilaments("");
-        document.getElementById("types").innerHTML = "<select name=\"materialType\" id=\"materialType\">" + filaments + "</select>";
+    async function writeTag() {
+      const button = document.getElementById("writeTag");
+      const message = document.getElementById("writeStatus");
+      const material = document.getElementById("materialType");
+      if (button.disabled) return;
+      if (!material || !material.value) {
+        message.textContent = "Select a filament before writing.";
         return;
       }
-      document.getElementById("materialBrand").value = localStorage.getItem("materialBrand");
-      var selectedValue = document.getElementById("materialBrand").value;
-      change_types(selectedValue);
-      document.getElementById("materialType").value = localStorage.getItem("materialType");
-      document.getElementById("materialWeight").value = localStorage.getItem("materialWeight");
-      document.getElementById("materialColor").value = localStorage.getItem("materialColor");
+
+      const settings = {
+        materialBrand: document.getElementById("materialBrand").value,
+        materialType: material.value,
+        materialWeight: document.getElementById("materialWeight").value,
+        materialColor: document.getElementById("materialColor").value
+      };
+      button.disabled = true;
+      message.textContent = "Writing and verifying. Keep the tag on the reader.";
+      try {
+        const response = await fetch("/write-tag", {
+          method: "POST",
+          body: new URLSearchParams(settings)
+        });
+        message.textContent = await response.text();
+        if (response.ok) {
+          Object.entries(settings).forEach(([key, value]) => localStorage.setItem(key, value));
+        }
+      } catch {
+        message.textContent = "Could not confirm the write. Keep the same tag on the reader and try again.";
+      } finally {
+        button.disabled = false;
+      }
     }
+    function loadFilaments(savedId) {
+      const brand = document.getElementById("materialBrand").value;
+      const material = document.getElementById("materialType");
+      const options = catalog.list
+        .filter(item => item?.base?.brand === brand)
+        .map(({base}) => new Option(base.name, base.id, false, String(base.id) === savedId));
+      material.replaceChildren(...options);
+    }
+
+    function loadColorPresets() {
+      const brand = document.getElementById("materialBrand").value;
+      const preset = document.getElementById("materialColorPreset");
+      const colors = catalog.colorPresets?.[brand];
+      preset.replaceChildren(new Option("Custom color", ""));
+      for (const [name, hex] of Object.entries(colors ?? {})) {
+        if (name.trim() && typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex)) {
+          preset.add(new Option(name, hex.toLowerCase()));
+        }
+      }
+      preset.hidden = preset.options.length === 1;
+      syncColorPreset();
+    }
+
+    function change_types() {
+      if (!catalog) return;
+      if (document.getElementById("materialColorPreset").value) {
+        const picker = document.getElementById("materialColor");
+        picker.value = picker.defaultValue;
+      }
+      loadFilaments();
+      loadColorPresets();
+    }
+
+    function loadCache() {
+      const brand = document.getElementById("materialBrand");
+      const savedBrand = localStorage.getItem("materialBrand");
+      const restored = Array.from(brand.options).some(option => option.value === savedBrand);
+      if (restored) brand.value = savedBrand;
+      loadFilaments(restored ? localStorage.getItem("materialType") : null);
+      if (restored) {
+        const weight = document.getElementById("materialWeight");
+        const savedWeight = localStorage.getItem("materialWeight");
+        if (Array.from(weight.options).some(option => option.value === savedWeight)) weight.value = savedWeight;
+        const savedColor = localStorage.getItem("materialColor");
+        if (savedColor && /^#[0-9a-f]{6}$/i.test(savedColor)) {
+          document.getElementById("materialColor").value = savedColor;
+        }
+      }
+      loadColorPresets();
+    }
+    function syncColorPreset() {
+      const picker = document.getElementById("materialColor");
+      const preset = document.getElementById("materialColorPreset");
+      preset.value = Array.from(preset.options).some(option => option.value === picker.value)
+        ? picker.value : "";
+    }
+
+    function applyColorPreset() {
+      const preset = document.getElementById("materialColorPreset");
+      if (preset.value) {
+        document.getElementById("materialColor").value = preset.value;
+      }
+    }
+
     function clearCache() {
       localStorage.clear();
-      document.getElementById("materialBrand").value = "Generic";
+      const brand = document.getElementById("materialBrand");
+      brand.value = Array.from(brand.options).some(option => option.value === "Generic") ? "Generic" : brand.options[0]?.value;
       change_types();
-      document.getElementById("materialType").value = "00001";
       document.getElementById("materialWeight").value = "1 KG";
       document.getElementById("materialColor").value = "#0000FF";
-      sendData();
+      syncColorPreset();
+      document.getElementById("writeStatus").textContent = "";
     }
     function openConf() {
       var xhr = new XMLHttpRequest();
@@ -311,20 +352,10 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
       xhr.send(postdata);
     }
     function loadVendors() {
-      try {
-        const objDb = JSON.parse(jsonDb);
-        let vendors = "";
-        const seenBrands = new Set();
-        for (const item of objDb.result.list) {
-          if (item && item.base && item.base.brand && !seenBrands.has(item.base.brand)) {
-            vendors += "<option value=\"" + item.base.brand + "\">" + item.base.brand + "</option>";
-            seenBrands.add(item.base.brand);
-          }
-        }
-        document.getElementById("brands").innerHTML = "<select name=\"materialBrand\" id=\"materialBrand\" onchange=\"change_types()\">" + vendors + "</select>";
-      } catch (error) {
-        document.getElementById("brands").innerHTML = "<select name=\"materialBrand\" id=\"materialBrand\" onchange=\"change_types()\"><option value=\"Generic\">Generic</option><option value=\"Creality\">Creality</option></select>";
-      }
+      const brands = new Set(catalog.list.map(item => item?.base?.brand).filter(Boolean));
+      const brand = document.getElementById("materialBrand");
+      brand.replaceChildren(...Array.from(brands, name => new Option(name, name)));
+      if (brands.has("Generic")) brand.value = "Generic";
     }
     function loadDb() {
       var xhr = new XMLHttpRequest();
@@ -332,13 +363,14 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
         if (this.readyState == 4) {
           if (this.status == 200) {
             if (this.responseText.includes('"kvParam":')) {
-              jsonDb = this.responseText;
-              const objDb = JSON.parse(jsonDb);
-              dbVersion = objDb.result.version;
-
-
-              loadVendors();
-              loadCache();
+              try {
+                catalog = JSON.parse(this.responseText).result;
+                dbVersion = catalog.version;
+                loadVendors();
+                loadCache();
+              } catch {
+                document.getElementById("message").textContent = "Could not load the material database.";
+              }
             } else {
               document.getElementById("message").innerHTML = "<label class=\"errormsg\">Error: failed to load material_database.json</label>";
             }
@@ -350,9 +382,9 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
     }
     function loadParam() {
       var matID = document.getElementById("materialType").value;
-      const objDb = JSON.parse(jsonDb);
-      for (let i in objDb.result.list) {
-        if (objDb.result.list[i].base.id == matID) {
+      if (!catalog) return;
+      for (const item of catalog.list) {
+        if (item.base?.id == matID) {
           paramStr = "<tr><td></td><td><br>";
           paramStr += "<label style=\"display: block;text-align: right;\">";
           paramStr += " <svg xmlns=\"http://www.w3.org/2000/svg\" height=\"32px\" viewBox=\"0 0 24 24\" width=\"32px\"";
@@ -360,9 +392,12 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
           paramStr += "<path d=\"M0 0h24v24H0z\" fill=\"none\" />";
           paramStr += "<path d=\"M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z\" />";
           paramStr += "</svg></label></td></tr>";
-          paramStr += "<th colspan=\"2\"><b>Filament Type: " + objDb.result.list[i].base.name + "</b></th>";
-          for (var key in objDb.result.list[i].kvParam) {
-            paramStr += "<tr><td><b>" + key + "</b></td><td width=50px><b>" + objDb.result.list[i].kvParam[key] + "</b></td></tr>";
+          const escape = value => String(value).replace(/[&<>]/g, character => ({
+            "&": "&amp;", "<": "&lt;", ">": "&gt;"
+          })[character]);
+          paramStr += "<th colspan=\"2\"><b>Filament Type: " + escape(item.base.name) + "</b></th>";
+          for (const [key, value] of Object.entries(item.kvParam ?? {})) {
+            paramStr += "<tr><td><b>" + escape(key) + "</b></td><td width=50px><b>" + escape(value) + "</b></td></tr>";
           }
         }
       }
@@ -388,6 +423,43 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
       document.getElementById("dstatus").innerHTML = "";
       document.getElementById("dbtnsel").style.display = "block";
       document.getElementById('dbfile').value = "";
+      const source = localStorage.getItem("githubCatalogUrl");
+      if (source) document.getElementById("githubCatalogUrl").value = source;
+    }
+    async function updateFromGithub() {
+      const button = document.getElementById("githubCatalogUpdate");
+      const status = document.getElementById("dstatus");
+      const url = document.getElementById("githubCatalogUrl").value.trim();
+      button.disabled = true;
+      status.textContent = "The ESP32 is downloading the catalog from GitHub…";
+      try {
+        const download = await fetch("/github-catalog", {
+          method: "POST",
+          body: new URLSearchParams({url})
+        });
+        if (!download.ok) throw new Error(await download.text());
+        const ticket = await download.text();
+        const endpoint = "/github-catalog?ticket=" + encodeURIComponent(ticket);
+        const staged = await fetch(endpoint);
+        if (!staged.ok) throw new Error(await staged.text());
+        const data = (await staged.json()).result;
+        if (!Array.isArray(data?.list) || !data.list.length || !data.list.every(item =>
+          /^[0-9a-z]{5}$/i.test(item?.base?.id) &&
+          typeof item.base.brand === "string" && item.base.brand &&
+          typeof item.base.name === "string" && item.base.name &&
+          item.kvParam && typeof item.kvParam === "object")) {
+          throw new Error("The downloaded file is not a valid material catalog.");
+        }
+        const install = await fetch(endpoint, {method: "PUT"});
+        if (!install.ok) throw new Error(await install.text());
+        localStorage.setItem("githubCatalogUrl", url);
+        status.textContent = await install.text();
+        loadDb();
+      } catch (error) {
+        status.textContent = error.message || "Could not update the catalog from GitHub.";
+      } finally {
+        button.disabled = false;
+      }
     }
     function formatBytes(bytes) {
       if (bytes == 0) return '0 Bytes'; var k = 1024, dm = 2, sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'], i = Math.floor(Math.log(bytes) / Math.log(k)); return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
@@ -508,6 +580,17 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
     const uploadDbFromPrinter = async () => {
       const res = await downloadDb();
       if (res.length > 0) {
+        let updated;
+        try {
+          updated = JSON.parse(res);
+          if (!Array.isArray(updated.result?.list)) throw new Error("Missing material list");
+          if (catalog?.colorPresets && !updated.result.colorPresets) {
+            updated.result.colorPresets = catalog.colorPresets;
+          }
+        } catch {
+          document.getElementById("dstatus").textContent = "Could not parse the printer's material database.";
+          return;
+        }
         document.getElementById("dupload").style.display = "none";
         document.getElementById("dbtnsel").style.display = "none";
         document.getElementById("pupload").style.display = "none";
@@ -532,7 +615,7 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
           document.getElementById("dstatus").innerHTML = "<div id='loader'></div><br>Updating database, Please wait.";
         };
         xhr.open("POST", "/updatedb.html", true);
-        Promise.resolve(new TextEncoder().encode(res))
+        Promise.resolve(new TextEncoder().encode(JSON.stringify(updated)))
           .then(v => compress(v))
           .then(v => {
             var formData = new FormData();
@@ -550,6 +633,11 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
       window.location.href = "/";
     }
     window.addEventListener("DOMContentLoaded", function () {
+      const picker = document.getElementById("materialColor");
+      picker.addEventListener("input", syncColorPreset);
+      document.getElementById("materialBrand").addEventListener("change", change_types);
+      document.getElementById("materialColorPreset").addEventListener("change", applyColorPreset);
+      syncColorPreset();
       loadDb();
     });
   </script>
@@ -603,7 +691,7 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
           </td>
           <td>
             <div class="types" id="types">
-              <select name=\"materialType\" id=\"materialType\"></select>
+              <select name="materialType" id="materialType"></select>
             </div>
           </td>
         </tr>
@@ -626,33 +714,19 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
             <b>Filament Color:</b>
           </td>
           <td>
-            <input name="materialColor" id="materialColor" type="color" value="#0000FF" list="commonColors" />
-            <datalist id="commonColors">
-              <option value="#1200F6" />
-              <option value="#3894E1" />
-              <option value="#FEFF01" />
-              <option value="#F8D531" />
-              <option value="#F38E24" />
-              <option value="#52D048" />
-              <option value="#00FEBE" />
-              <option value="#B700F3" />
-              <option value="#EE301A" />
-              <option value="#FA5959" />
-              <option value="#FFFFFF" />
-              <option value="#D8D8D8" />
-              <option value="#4C4C4C" />
-              <option value="#782543" />
-              <option value="#000000" />
-            </datalist>
+            <select id="materialColorPreset" aria-label="Filament color preset" hidden></select>
+            <input name="materialColor" id="materialColor" type="color" value="#0000FF" />
           </td>
         </tr>
       </table>
       <br>
       <div id="message"><label class="msg">&nbsp;</label></div>
+      <p>Place one tag on the reader, then click Write Tag.</p>
+      <p id="writeStatus" role="status"></p>
       <br>
       <input type="submit" class="btn" value="Reset"
-        onClick="clearCache()">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<input type="submit" class="btn" value="Apply"
-        onClick="sendData()">
+        onClick="clearCache()">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<button type="button" class="btn" id="writeTag"
+        onClick="writeTag()">Write Tag</button>
     </div>
   </center>
   <dialog id="cDialog">
@@ -830,6 +904,11 @@ static const char indexData[] PROGMEM = R"==(<!DOCTYPE html>
                       style="display: none;"></center>
                   <center><input id="pupload" type="button" class="btn" value="Update From Printer"
                       onClick="uploadDbFromPrinter();" style="display: none;"></center>
+                  <label for="githubCatalogUrl">GitHub raw catalog URL</label><br>
+                  <input id="githubCatalogUrl" type="url" size="35"
+                    placeholder="https://raw.githubusercontent.com/OWNER/REPO/BRANCH/db/k2.json"><br>
+                  <center><button type="button" class="btn" id="githubCatalogUpdate"
+                    onclick="updateFromGithub()">Update From GitHub</button></center>
                 </div>
               </form>
             </td>
