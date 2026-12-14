@@ -71,6 +71,8 @@ Creality RFID Tag Data
 <a href=https://github.com/DnG-Crafts/K2-RFID/tree/main/Arduino/ESP8266>Code for ESP8266 boards</a><br>
 <a href=https://github.com/DnG-Crafts/K2-RFID/tree/main/Arduino/Pico_W>Code for Pico W boards</a><br>
 
+The [ESP32 catalog guide](Arduino/ESP32/ColorPresets.md) covers catalog-driven filament selection, named color presets per brand, direct GitHub catalog updates, and verified tag writes.
+
 <br><br>
 
 Flash Code:
