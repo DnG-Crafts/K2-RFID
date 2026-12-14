@@ -8,14 +8,18 @@
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include "src/includes.h"
+#include "src/SpoolTagReader.h"
 
 #define SS_PIN 5
 #define RST_PIN 21
 #define SPK_PIN 27
 
-MFRC522 mfrc522(SS_PIN, RST_PIN);
-MFRC522::MIFARE_Key key;
-MFRC522::MIFARE_Key ekey;
+#ifdef SPOOL_RFID_PN532
+SpoolTagReader tagReader(SS_PIN);
+#else
+SpoolTagReader tagReader(SS_PIN, RST_PIN);
+#endif
+bool readerReady = false;
 WebServer webServer(80);
 AES aes;
 File upFile;
@@ -40,9 +44,7 @@ void setup()
 {
   LittleFS.begin(true);
   loadConfig();
-  SPI.begin();
-  mfrc522.PCD_Init();
-  key = {255, 255, 255, 255, 255, 255};
+  readerReady = tagReader.begin();
   pinMode(SPK_PIN, OUTPUT);
   if (AP_SSID == "" || AP_PASS == "")
   {
@@ -79,6 +81,11 @@ void setup()
   webServer.on("/github-catalog", HTTP_PUT, installGithubCatalog);
   webServer.on("/config", HTTP_POST, handleConfigP);
   webServer.on("/write-tag", HTTP_POST, handleWriteTag);
+  webServer.on("/reader-status", HTTP_GET, []() {
+    webServer.sendHeader("Cache-Control", "no-store");
+    webServer.send(readerReady ? 200 : 503, "text/plain",
+                   readerReady ? "RFID reader ready" : "RFID reader not detected");
+  });
   webServer.on("/update.html", HTTP_POST, []() {
     webServer.send(200, "text/plain", upMsg);
     delay(1000);
@@ -103,39 +110,35 @@ void loop()
   webServer.handleClient();
 }
 
-bool selectTag()
+bool selectSameTag(const SpoolTag &expected)
 {
-  mfrc522.PCD_StopCrypto1();
-  mfrc522.PCD_AntennaOff();
-  delay(5);
-  mfrc522.PCD_AntennaOn();
-  delay(5);
-  return mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial();
-}
-
-bool selectSameTag(const MFRC522::Uid &expected)
-{
-  return selectTag() && mfrc522.uid.size == expected.size &&
-         memcmp(mfrc522.uid.uidByte, expected.uidByte, expected.size) == 0;
+  SpoolTag selected;
+  return tagReader.select(selected) && selected.classic && selected.uidSize == expected.uidSize &&
+         memcmp(selected.uid, expected.uid, expected.uidSize) == 0;
 }
 
 const char *writeSpoolTag(const String &data)
 {
-  if (!selectTag())
-    return "Could not read a tag. Place one tag flat on the reader and try again.";
+  if (!readerReady)
+    return "RFID reader not detected. Check the wiring and restart the ESP32.";
 
-  const MFRC522::PICC_Type type = mfrc522.PICC_GetType(mfrc522.uid.sak);
-  if (type != MFRC522::PICC_TYPE_MIFARE_MINI && type != MFRC522::PICC_TYPE_MIFARE_1K &&
-      type != MFRC522::PICC_TYPE_MIFARE_4K)
+  SpoolTag tag;
+  if (!tagReader.select(tag))
+    return "Could not read a tag. Place one tag flat on the reader and try again.";
+  if (!tag.classic)
     return "Unsupported tag. Use a MIFARE Classic spool tag.";
 
-  const MFRC522::Uid tag = mfrc522.uid;
-  createKey();
+  const byte defaultKey[] = {255, 255, 255, 255, 255, 255};
+  byte repeatedUid[16];
+  for (byte i = 0; i < sizeof(repeatedUid); i++)
+    repeatedUid[i] = tag.uid[i % 4];
+
+  byte derivedKey[16];
+  aes.encrypt(0, repeatedUid, derivedKey);
+
   const byte trailer = 7;
-  const byte auth = MFRC522::PICC_CMD_MF_AUTH_KEY_A;
-  const bool needsKeyUpdate = mfrc522.PCD_Authenticate(auth, trailer, &key, &mfrc522.uid) == MFRC522::STATUS_OK;
-  if (!needsKeyUpdate && (!selectSameTag(tag) ||
-      mfrc522.PCD_Authenticate(auth, trailer, &ekey, &mfrc522.uid) != MFRC522::STATUS_OK))
+  const bool needsKeyUpdate = tagReader.authenticate(trailer, tag, defaultKey);
+  if (!needsKeyUpdate && (!selectSameTag(tag) || !tagReader.authenticate(trailer, tag, derivedKey)))
     return "Could not authenticate the spool tag. Keep the same tag on the reader and try again.";
 
   byte encoded[3][16];
@@ -144,52 +147,29 @@ const char *writeSpoolTag(const String &data)
     byte blockData[16];
     memcpy(blockData, data.c_str() + i * 16, sizeof(blockData));
     aes.encrypt(1, blockData, encoded[i]);
-    if (mfrc522.MIFARE_Write(4 + i, encoded[i], sizeof(encoded[i])) != MFRC522::STATUS_OK)
+    if (!tagReader.writeBlock(4 + i, encoded[i]))
       return "Write failed. Keep the same tag on the reader and try again.";
   }
 
-  byte buffer[18];
-  byte size = sizeof(buffer);
+  byte buffer[16];
   if (needsKeyUpdate)
   {
-    if (mfrc522.MIFARE_Read(trailer, buffer, &size) != MFRC522::STATUS_OK)
+    if (!tagReader.readBlock(trailer, buffer))
       return "Could not read the tag settings. Keep the same tag on the reader and try again.";
 
-    memcpy(buffer, ekey.keyByte, sizeof(ekey.keyByte));
-    memcpy(buffer + 10, ekey.keyByte, sizeof(ekey.keyByte));
-    if (mfrc522.MIFARE_Write(trailer, buffer, 16) != MFRC522::STATUS_OK ||
-        !selectSameTag(tag) ||
-        mfrc522.PCD_Authenticate(auth, trailer, &ekey, &mfrc522.uid) != MFRC522::STATUS_OK)
+    memcpy(buffer, derivedKey, 6);
+    memcpy(buffer + 10, derivedKey, 6);
+    if (!tagReader.writeBlock(trailer, buffer) || !selectSameTag(tag) ||
+        !tagReader.authenticate(trailer, tag, derivedKey))
       return "Could not verify the tag settings. Keep the same tag on the reader and try again.";
   }
 
   for (byte i = 0; i < 3; i++)
   {
-    size = sizeof(buffer);
-    if (mfrc522.MIFARE_Read(4 + i, buffer, &size) != MFRC522::STATUS_OK ||
-        memcmp(buffer, encoded[i], sizeof(encoded[i])) != 0)
+    if (!tagReader.readBlock(4 + i, buffer) || memcmp(buffer, encoded[i], sizeof(encoded[i])) != 0)
       return "Read-back verification failed. Keep the same tag on the reader and try again.";
   }
   return nullptr;
-}
-
-void createKey()
-{
-  int x = 0;
-  byte uid[16];
-  byte bufOut[16];
-  for (int i = 0; i < 16; i++)
-  {
-    if (x >= 4)
-      x = 0;
-    uid[i] = mfrc522.uid.uidByte[x];
-    x++;
-  }
-  aes.encrypt(0, uid, bufOut);
-  for (int i = 0; i < 6; i++)
-  {
-    ekey.keyByte[i] = bufOut[i];
-  }
 }
 
 void handleIndex()
@@ -532,8 +512,7 @@ void handleWriteTag()
   const String serial = String(random(100000, 999999));
   const String data = "AB1240276A21" + material + "0" + color + length + serial + "00000000000000";
   const char *error = writeSpoolTag(data);
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
+  tagReader.finish();
   tone(SPK_PIN, error ? 400 : 1000, 200);
 
   if (error)
