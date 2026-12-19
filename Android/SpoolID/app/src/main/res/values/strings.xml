@@ -129,12 +129,15 @@
     <string name="failed_to_create_db_backup_file">Failed to create .db backup file.</string>
     <string name="cannot_write_to_selected_directory">Cannot write to selected directory.</string>
     <string name="select_backup_folder">Select backup folder</string>
+    <string name="select_save_folder">Select save folder</string>
     <string name="photo_capture_cancelled_or_failed">Photo capture cancelled or failed.</string>
     <string name="storage_permission_denied_cannot_perform_action">Storage permission denied. Cannot perform action.</string>
     <string name="import_cancelled">Import cancelled.</string>
     <string name="failed_to_select_import_file">Failed to select import file.</string>
     <string name="export_cancelled">Export cancelled.</string>
     <string name="failed_to_get_export_directory">Failed to get export directory.</string>
+    <string name="save_cancelled">Save cancelled.</string>
+    <string name="failed_to_get_save_directory">Failed to get save directory.</string>
     <string name="api_materiallist">https://api.crealitycloud.com/api/cxy/v2/slice/profile/official/materialList</string>
     <string name="api_useragent">BBL-Slicer/v01.09.03.50 (dark) Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.52</string>
     <string name="utf_8">UTF-8</string>
@@ -202,4 +205,5 @@
     <string name="vendor_name">Vendor Name</string>
     <string name="filament">Filament</string>
     <string name="spool">Spool</string>
+    <string name="copydata">Copy</string>
 </resources>

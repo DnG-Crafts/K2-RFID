@@ -3,33 +3,35 @@ plugins {
 }
 
 android {
-    namespace 'dngsoftware.spoolid'
-    compileSdk 36
+    namespace = 'dngsoftware.spoolid'
+    compileSdk = 37
 
     defaultConfig {
-        applicationId "dngsoftware.spoolid"
-        minSdk 21
-        targetSdk 36
-        versionCode 1
-        versionName "1.0"
+        applicationId = "dngsoftware.spoolid"
+        minSdk = 21
+        targetSdk = 37
+        versionCode = 1
+        versionName = "1.0"
     }
 
     buildTypes {
         release {
-            minifyEnabled true
-            shrinkResources true
+            minifyEnabled = true
+            shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_11
-        targetCompatibility JavaVersion.VERSION_11
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+    buildFeatures {
+        viewBinding = true
     }
 }
 
 dependencies {
     implementation libs.jsch
-    implementation libs.material
     implementation libs.constraintlayout.v214
     implementation libs.activity.v108
     implementation libs.preference

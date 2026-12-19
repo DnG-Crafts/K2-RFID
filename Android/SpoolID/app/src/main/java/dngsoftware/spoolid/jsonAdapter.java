@@ -1,6 +1,5 @@
 package dngsoftware.spoolid;
 
-import static dngsoftware.spoolid.Utils.*;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -20,6 +19,7 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.textfield.MaterialAutoCompleteTextView;
 import com.google.android.material.textfield.TextInputLayout;
 import java.security.SecureRandom;
+import java.util.Collections;
 import java.util.Locale;
 
 public class jsonAdapter extends RecyclerView.Adapter<jsonAdapter.ViewHolder> {
@@ -69,9 +69,9 @@ public class jsonAdapter extends RecyclerView.Adapter<jsonAdapter.ViewHolder> {
             holder.itemValue.setFilters(new InputFilter[0]);
 
             if (currentItem.jKey.equalsIgnoreCase("brand") || currentItem.jKey.equalsIgnoreCase("filament_vendor")) {
-                holder.itemValue.setAdapter(new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item, filamentVendors));
+                holder.itemValue.setAdapter(new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item, Constants.FILAMENT_VENDORS));
             } else if (currentItem.jKey.equalsIgnoreCase("meterialtype") || currentItem.jKey.equalsIgnoreCase("filament_type")) {
-                holder.itemValue.setAdapter(new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item, filamentTypes));
+                holder.itemValue.setAdapter(new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item, Constants.FILAMENT_TYPES));
             } else {
                 holder.itemValue.setAdapter(null);
             }
