@@ -13,6 +13,8 @@ import android.os.Looper;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
+import android.util.Log;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.inputmethod.InputMethodManager;
@@ -22,6 +24,7 @@ import android.widget.Spinner;
 import android.widget.Toast;
 
 import androidx.annotation.ColorRes;
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
@@ -88,7 +91,19 @@ public final class Ui {
     }
 
     public Dialog fullScreen(View content, int title) {
-        Dialog dialog = new Dialog(activity, R.style.Theme_SpoolID);
+        Dialog dialog = new Dialog(activity, R.style.Theme_SpoolID) {
+            @Override
+            public boolean dispatchTouchEvent(@NonNull MotionEvent event) {
+                try {
+                    return super.dispatchTouchEvent(event);
+                } catch (IndexOutOfBoundsException e) {
+                    // Android bug: word selection can use a position outside the text
+                    // (WordIterator, via Editor.onTouchEvent). Drop the touch instead of crashing.
+                    Log.w("Ui", "Ignored a text selection error", e);
+                    return true;
+                }
+            }
+        };
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(false);
         dialog.setTitle(title);

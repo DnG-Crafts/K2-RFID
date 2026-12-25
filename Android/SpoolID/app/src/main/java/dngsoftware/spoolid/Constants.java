@@ -28,7 +28,7 @@ public final class Constants {
         return MATERIAL_GRAMS[indexOf(MATERIAL_WEIGHTS, weight)];
     }
 
-    public static final String[] PRINTER_TYPES = {"K2", "K1", "HI", "i7"};
+    public static final String[] PRINTER_TYPES = {"K2", "K1", "HI", "i7", "K3"};
 
     public static final String NOZZLE = "0.4";
 
